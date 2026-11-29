@@ -76,6 +76,15 @@ keep_zvbi_out() {
 # puts them into the package's licenses/; Scripts/gen-android-notices.py shows them on the app's licences page and
 # refuses a package listed in MISSING that it has no text for. (The package's other file of VLC, its HRTF in
 # assets/hrtfs, is VLC's own, under VLC's LGPL 2.1+: VLC commit 387c991a.)
+# The contrib tree's folders that hold no code of libvlc.so (run 45654153560 listed them without a licence file):
+# meson's cross files; `lib`, which an install writes beside the sources; luac, the Lua compiler the build runs on the
+# build machine (Lua stays out: patches/libvlcjni/0002); and the DeckLink SDK's headers, which serve only VLC's
+# decklink module — while modules-<abi>.txt does not list it.
+not_in_libvlc() {
+  printf '%s ' meson-machinefile lib luac
+  grep -qx decklink "$out/modules-$1.txt" || printf '%s ' decklink
+}
+
 collect_licences() {
   local abi=$1 vlc=$2 contrib dir file files licences
   licences="$out/licenses-$abi"
@@ -86,6 +95,9 @@ collect_licences() {
   mkdir -p "$licences"
   : > "$licences/MISSING"
   for dir in "$contrib"/*/; do
+    case " $(not_in_libvlc "$abi") " in
+      *" $(basename "$dir") "*) echo "not code of libvlc.so: $(basename "$dir")/ ($(ls "$dir" | head -5 | tr '\n' ' '))"; continue ;;
+    esac
     # COPYING, COPYING.LIB, COPYINGv3, LICENSE.md, LICENCE-BSD.txt, Copyright, NOTICE …; not glslang's
     # license-checker.cfg nor a script.
     files=$(find "$dir" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) | grep -iE '/(copying|licen[cs]e|copyright|notice|unlicense)[^/]*$' \
@@ -97,6 +109,9 @@ collect_licences() {
     mkdir -p "$licences/$(basename "$dir")"
     while IFS= read -r file; do cp "$file" "$licences/$(basename "$dir")/"; done <<<"$files"
   done
+  # ⚠ The container's user copies them; a source's own mode (FFmpeg's COPYING.LGPLv2.1) left the runner's upload
+  # unable to read them (run 45654153560).
+  chmod -R a+rX "$licences"
   # As with zvbi: a search that finds nothing proves nothing. FFmpeg's and GnuTLS's must be there.
   [ -d "$licences/ffmpeg" ] && [ -d "$licences/gnutls" ] \
     || fail "no licence of FFmpeg or GnuTLS under $contrib — the contribs are not where collect_licences looks."
