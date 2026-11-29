@@ -34,7 +34,7 @@ code 3), at the state of this folder that built the libVLC that release ships. `
 
 ## Building it
 
-It needs Docker on an x86-64 Linux machine (GitHub's `ubuntu-24.04` runners build it) and a few hours per ABI. It
+It needs Docker on an x86-64 Linux machine (GitHub's `ubuntu-24.04` runners build it) and a few hours per ABI. This repository builds it itself: `.github/workflows/android-libvlc.yml` builds every ABI, checks the package and publishes it as a release here, tagged at the commit that built it. It
 runs inside VideoLAN's own build image for VLC for Android, the one libvlcjni's pinned commit names.
 
 ```bash
