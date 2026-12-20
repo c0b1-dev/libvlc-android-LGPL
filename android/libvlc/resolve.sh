@@ -3,7 +3,7 @@
 # resolve.sh — what the libvlcjni pin in engine.env stands for, read from that commit's own files.
 # Prints KEY=value lines (the workflow appends them to $GITHUB_OUTPUT):
 #   vlc=<the VLC commit libvlcjni tests>
-#   image=<the build image libvlcjni's CI uses>
+#   image=<the build image libvlcjni's CI uses, pinned to its digest (engine.env)>
 #   abis=<the ABIs to build, as a JSON list for the workflow's matrix>
 #
 #   android/libvlc/resolve.sh
@@ -32,9 +32,14 @@ vlc=$(curl -fsSL "$raw/buildsystem/get-vlc.sh" | sed -n 's/^VLC_TESTED_HASH=\([0
 image=$(curl -fsSL "$raw/buildsystem/gitlab/.gitlab-ci.yml" \
   | sed -n 's/^  image: \(registry\.videolan\.org\/vlc-debian-android:[0-9]*\)$/\1/p' \
   | one "vlc-debian-android image in libvlcjni's CI file")
+# Pulled by digest (engine.env BUILD_IMAGE): the tag alone could be given other contents.
+case "${BUILD_IMAGE:-}" in
+  "$image"@sha256:*) ;;
+  *) fail "libvlcjni names $image, engine.env pins ${BUILD_IMAGE:-nothing}: write that image's digest there." ;;
+esac
 
 abis=$(printf '"%s",' $ABIS)
 
 echo "vlc=$vlc"
-echo "image=$image"
+echo "image=$BUILD_IMAGE"
 echo "abis=[${abis%,}]"

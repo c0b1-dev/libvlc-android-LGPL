@@ -21,10 +21,11 @@
 #   7. libvlc.so carries the adaptive stop fix (patches/vlc/9005): its debug line;
 #   8. libvlc.so carries the decoder's missing-window fix (patches/vlc/9006): its debug line;
 #   9. libvlc.so carries the decoder's GPU-readable pictures (patches/vlc/9008): its debug line;
-#  10. every library carries its symbol table (task 8.6): the app's build strips it from what ships
+#  10. libvlc.so carries the resume after a seek while paused (patches/vlc/9009): its debug line;
+#  11. every library carries its symbol table (task 8.6): the app's build strips it from what ships
 #      and puts it into the bundle, so Play Console names the functions in a native crash; locally,
 #      ndk-stack reads it from this package;
-#  11. the package carries the licences of the code built into libvlc.so, its contribs (licenses/, with
+#  12. the package carries the licences of the code built into libvlc.so, its contribs (licenses/, with
 #      FFmpeg's and GnuTLS's at least; build.sh's collect_licences): the app's licences page shows them.
 # Needs `readelf` (binutils on Linux; on a Mac: READELF=<the NDK's llvm-readelf>).
 # Held by check-test.sh.
@@ -105,6 +106,10 @@ for abi in $ABIS; do
   grep -qaF "AImageReader: pictures the GPU can read too" "$dir/libvlc.so" \
     || fail "$abi: libvlc.so lacks the decoder's GPU-readable pictures (patches/vlc/9008) — picture-in-picture and rotations show black."
   echo "  ✓ $abi: the decoder's GPU-readable pictures (patches/vlc/9008)"
+
+  grep -qaF "resuming video from the input thread" "$dir/libvlc.so" \
+    || fail "$abi: libvlc.so lacks the resume after a seek while paused (patches/vlc/9009) — play after a jump while paused keeps the picture frozen."
+  echo "  ✓ $abi: the resume after a seek while paused (patches/vlc/9009)"
 
   for lib in $LIBS; do
     # Read whole first: `grep -q` in a pipe can end readelf early, and pipefail would then refuse.

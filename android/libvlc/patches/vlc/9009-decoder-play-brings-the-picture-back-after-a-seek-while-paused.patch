@@ -1,0 +1,61 @@
+From c093b60864924efe79cab1f506f8503b70e3e074 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9009-decoder-paused-seek@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 20 Dec 2026 21:30:00 +0100
+Subject: [PATCH] decoder: "play" brings the picture back after a seek while
+ paused
+
+A seek while paused decodes ahead into the paused video output, to show one
+picture of the new position. MediaCodec hands out only so many buffers: the
+decoder thread waits for a free input buffer (dequeue_in with no time-out),
+which comes back only once the output releases pictures, and a paused output
+releases none. The same thread was the only one that resumed the output, so
+both waited for good. Seen in Cobi Player on Android (and measured the same
+way with VideoToolbox on Apple's engine): after a jump while paused, "play"
+brought back the sound but not the picture, until the next jump while
+playing, which drops the queued pictures.
+
+- vlc_input_decoder_ChangePause resumes the video output itself, under the
+  fifo lock and with the same guards as vlc_input_decoder_Flush's
+  vout_FlushAll from the same thread. The decoder thread then finds the
+  output already resumed and goes on.
+- A debug line ("resuming video from the input thread") lets Cobi Player's
+  package check see the patch in the build.
+
+Not upstream: VLC master (20.12.2026) still resumes the output only from the
+decoder thread. Apple's engine carries the same change as SwiftVLC-LGPL's
+scripts/patches/0009-resume-video-after-paused-seek.patch.
+---
+ src/input/decoder.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 64edcf7..74865c2 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -2880,6 +2880,22 @@ void vlc_input_decoder_ChangePause( vlc_input_decoder_t *p_owner,
+     p_owner->paused = b_paused;
+     p_owner->pause_date = i_date;
+     p_owner->frames_countdown = 0;
++
++    /* Cobi Player patch 9009 (not upstream): resume the video output from
++     * here, not from the decoder thread. A seek while paused decodes ahead to
++     * show one picture; the decoder can hold more pictures in the paused output
++     * than that one, and once it has no buffer left the decoder thread waits
++     * inside pf_decode() for the output to release one. Only a resumed output
++     * releases pictures, and only the decoder thread resumed it: the picture
++     * stayed frozen for good while the audio, which has its own thread, played
++     * on. */
++    if( !b_paused && p_owner->output_paused && p_owner->cat == VIDEO_ES )
++    {
++        msg_Dbg( &p_owner->dec, "resuming video from the input thread" );
++        Decoder_ChangeOutputPause( p_owner, false, i_date );
++        decoder_Notify( p_owner, on_output_paused, false, i_date );
++    }
++
+     vlc_fifo_Signal( p_owner->p_fifo );
+     vlc_fifo_Unlock( p_owner->p_fifo );
+ }
+-- 
+2.54.0 (Apple Git-157)
+
