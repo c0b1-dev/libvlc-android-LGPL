@@ -1,0 +1,208 @@
+From bc98b6aa3b77bcc389432388cd9a89774b658ac3 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9012-android-nas-folder@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 27 Dec 2026 21:52:17 +0100
+Subject: [PATCH] android: one folder on a network drive that may be read
+ beside the app's proxy
+
+Patch 9003 refuses every network scheme but http(s) while the app's proxy is set,
+smb too, so that nothing of the provider's goes past the viewer's VPN. Cobi
+Player keeps the viewer's recordings on a drive in the home network, and while a
+profile has a connection of its own they could not be played.
+
+The app names one folder in the Java system property ch.codebits.cobiplayer.nas,
+"smb://host[:port]/share[/folder]/", and clears it for none. While the proxy is
+set, access_New() (src/input/access.c) lets an address pass that begins with
+exactly that, and refuses every other one as before, first addresses and
+redirects alike. The folder ends in '/' and holds the whole host, so neither a
+longer host name nor a host behind a login passes.
+
+The folder is read letter by letter, because smb2.c decodes the whole address
+again before libsmb2 takes it apart: "nas%2540other" would become a login and the
+host "other". So the host may hold only letters, digits and "-._~", or be an IPv6
+address in brackets (its zone as "%25wlan0"). Anything that is no such folder (an
+empty share, a login, a query, a fragment, another scheme), and a property that
+can't be read, mean none. An address with a query never passes: libsmb2 would take
+it as arguments. Nor does a folder or an address that opens another one than it says:
+an encoded '/', NUL or '?' would move its parts, a '%' without its two digits makes VLC
+encode all the others again (another name), and ".." leads out of the folder, with '\'
+for '/' as well.
+
+Not touched: where http and https go. They are routed before this is asked, and
+always to the proxy. With the property not set the engine behaves as with 9003
+alone. Read through System.getProperty, the call 9003 makes: no new JNI symbol, no
+libvlcjni change. SMB 1 does not come into it: VLC's old module for it (dsm) is not
+in this engine (patches/libvlcjni/0006).
+
+The Android twin of the Apple engine's patch 0012. Not upstream.
+---
+ src/android/specific.c | 118 +++++++++++++++++++++++++++++++++++++++++
+ src/input/access.c     |   6 ++-
+ src/libvlc.h           |   5 ++
+ 3 files changed, 127 insertions(+), 2 deletions(-)
+
+diff --git a/src/android/specific.c b/src/android/specific.c
+index bae732f..3aab804 100644
+--- a/src/android/specific.c
++++ b/src/android/specific.c
+@@ -451,6 +451,124 @@ bool vlc_android_AppProxyAllowsScheme(const char *scheme)
+     return !set;
+ }
+ 
++/* [Cobi 9012] The one folder that may be read beside the proxy: the twin of
++ * Apple's vlc_darwin_SetProxyException. The app sets the Java property below to
++ * "smb://host[:port]/share[/folder]/" (share and folder percent-encoded, no
++ * login), and clears it for none; anything else means none, and so does a
++ * property that can't be read.
++ * The app plays the viewer's own recordings from a drive in the home network
++ * while everything of the provider's goes through the proxy. An address passes
++ * when it begins with the whole folder, so its host stands there complete, with
++ * the '/' behind it: a longer host ("smb://nas.example/") and a host behind a
++ * login ("smb://nas@example/") do not begin like that. The worst a redirect can
++ * reach is that drive (some servers follow ".." out of the folder). http and
++ * https are not asked here: they always go to the proxy. */
++#define APP_PROXY_FOLDER_PROPERTY "ch.codebits.cobiplayer.nas"
++
++/* Whether an address opens just what it says. smb2.c decodes the whole of it
++ * before libsmb2 takes it apart: an encoded '/' or NUL would leave the share
++ * empty, an encoded '?' begin arguments. Where a '%' stands alone, VLC encodes
++ * every one of them once more: "My%20Share" would be asked for by just that
++ * name. And ".." leads out of a folder, '\' being another '/' to SMB. */
++static bool app_proxy_address_plain(const char *text)
++{
++    if (strchr(text, '\\') != NULL)
++        return false;
++    for (const char *up = text; (up = strstr(up, "/..")) != NULL; up += 3)
++        if (up[3] == '/' || up[3] == '\0')
++            return false;
++
++    while ((text = strchr(text, '%')) != NULL)
++    {
++        if (strspn(text + 1, "0123456789ABCDEFabcdef") < 2)
++            return false;
++        const char letter[] = { '%', text[1], text[2], '\0' };
++        if (strstr("%00%2E%2e%2F%2f%3F%3f%5C%5c", letter) != NULL)
++            return false;
++        text += 3;
++    }
++    return true;
++}
++
++/* "smb://host[:port]/share[/folder]/" and nothing else, letter by letter. The
++ * host may hold nothing that reads differently once it is decoded: smb2.c
++ * decodes the whole address again before libsmb2 takes it apart, and would find
++ * a login and the host "other" in "smb://nas%2540other/". */
++static bool app_proxy_folder_valid(const char *folder)
++{
++    static const char plain[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
++                                "abcdefghijklmnopqrstuvwxyz0123456789-._~";
++    if (strncmp(folder, "smb://", 6) != 0)
++        return false;
++
++    const char *p = folder + 6;
++    size_t host;
++    if (*p == '[')
++    {   /* an IPv6 address, its zone as "%25en0" */
++        host = strspn(++p, "0123456789ABCDEFabcdef:.");
++        p += host;
++        if (strncmp(p, "%25", 3) == 0)
++            p += 3 + strspn(p + 3, plain);
++        if (*(p++) != ']')
++            return false;
++    }
++    else
++        p += host = strspn(p, plain);
++    if (host == 0)
++        return false;
++    if (*p == ':')
++        p += 1 + strspn(p + 1, "0123456789");
++
++    /* a share of at least one letter, no query, no fragment, '/' at the end */
++    return p[0] == '/' && p[1] != '/' && p[1] != '\0'
++        && strpbrk(p, "?#") == NULL && p[strlen(p) - 1] == '/'
++        && app_proxy_address_plain(p);
++}
++
++bool vlc_android_AppProxyExcepts(const char *url)
++{
++    if (strncmp(url, "smb://", 6) != 0)
++        return false;
++    /* What follows a '?' libsmb2 takes as arguments. No recording's address has
++     * any, and in each a '%' of its name is written "%25". */
++    if (strchr(url, '?') != NULL || !app_proxy_address_plain(url))
++        return false;
++
++    bool b_detach;
++    JNIEnv *env = get_env(&b_detach);
++    if (env == NULL)
++        return false;
++
++    bool ok = false;
++    jstring jkey = (*env)->NewStringUTF(env, APP_PROXY_FOLDER_PROPERTY);
++    jstring jvalue = NULL;
++    if (jkey != NULL)
++        jvalue = (*env)->CallStaticObjectMethod(env, fields.System.clazz,
++                                                fields.System.getProperty, jkey);
++    if ((*env)->ExceptionCheck(env))
++    {
++        (*env)->ExceptionClear(env);
++        jvalue = NULL;
++    }
++    if (jvalue != NULL)
++    {
++        const char *folder = (*env)->GetStringUTFChars(env, jvalue, NULL);
++        if (folder != NULL)
++        {
++            ok = app_proxy_folder_valid(folder)
++              && strncmp(url, folder, strlen(folder)) == 0;
++            (*env)->ReleaseStringUTFChars(env, jvalue, folder);
++        }
++        else
++            (*env)->ExceptionClear(env); /* out of memory */
++        (*env)->DeleteLocalRef(env, jvalue);
++    }
++    if (jkey != NULL)
++        (*env)->DeleteLocalRef(env, jkey);
++    release_env(b_detach);
++    return ok;
++}
++
+ static bool app_proxy_routes(const char *url)
+ {
+     const char *colon = strchr(url, ':');
+diff --git a/src/input/access.c b/src/input/access.c
+index 7d9af3a..b1e50ea 100644
+--- a/src/input/access.c
++++ b/src/input/access.c
+@@ -126,8 +126,10 @@ static stream_t *access_New(vlc_object_t *parent, input_thread_t *input,
+             goto error;
+ #ifdef __ANDROID__
+         /* [Cobi 9003] While the app proxy is set, nothing may connect past it:
+-         * not the first URL, not one a redirect leads to. */
+-        if (!vlc_android_AppProxyAllowsScheme(access->psz_name))
++         * not the first URL, not one a redirect leads to.
++         * [Cobi 9012] But the app's one folder on a network drive. */
++        if (!vlc_android_AppProxyAllowsScheme(access->psz_name)
++         && !vlc_android_AppProxyExcepts(url))
+         {
+             msg_Err(access, "%s:// refused: it would bypass the app proxy",
+                     access->psz_name);
+diff --git a/src/libvlc.h b/src/libvlc.h
+index 540c2fb..d10201b 100644
+--- a/src/libvlc.h
++++ b/src/libvlc.h
+@@ -215,6 +215,11 @@ void var_OptionParse (vlc_object_t *, const char *, bool trusted);
+  * only the schemes that go to the proxy and local ones. See
+  * src/android/specific.c. */
+ bool vlc_android_AppProxyAllowsScheme(const char *scheme);
++
++/* [Cobi 9012] Whether this whole URL lies in the one folder on a network drive
++ * that may be read beside the proxy (the Java property
++ * ch.codebits.cobiplayer.nas). */
++bool vlc_android_AppProxyExcepts(const char *url);
+ #endif
+ 
+ # ifdef __cplusplus
+-- 
+2.54.0 (Apple Git-157)
+

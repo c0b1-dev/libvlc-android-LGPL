@@ -1,4 +1,4 @@
-From 8ef44d3e875c9827b30bf28134efa2c2ebdfd1c0 Mon Sep 17 00:00:00 2001
+From 51fdac1a1bf229492bff7ea7d2d64256eba30a86 Mon Sep 17 00:00:00 2001
 Message-Id: <cobiplayer-9003-android-app-proxy@localhost>
 From: Cobi Player <build@localhost>
 Date: Wed, 11 Nov 2026 22:20:28 +0100
@@ -13,9 +13,9 @@ of the Apple engine's patch 0007; the parts outside src/android are 0007's
 as they are. While the property is set:
 
 - Routed (src/android/specific.c, vlc_getProxyUrl): http, https and the
-  HTTP-speaking legacy schemes icyx/unsv/itpc (legacy http.c) and mmsh
-  (mmsh.c) go to the proxy, before the device's own (http.proxyHost);
-  https as CONNECT, the others in absolute form. A dead proxy fails them.
+  HTTP-speaking legacy schemes icyx/unsv/itpc (legacy http.c) go to the
+  proxy, before the device's own (http.proxyHost); https as CONNECT, the
+  others in absolute form. A dead proxy fails them.
   Read through System.getProperty, the call specific.c already makes for
   http.proxyHost: no new JNI symbol, no libvlcjni change.
 - Refused (src/input/access.c, one check in access_New): every other
@@ -24,6 +24,12 @@ as they are. While the property is set:
   answers into icyx:// and "Pragma: features" into mmsh://, and a Location
   may name rtsp, ftp, smb, ... HLS/DASH segments come through the same
   place.
+- The rule behind both: no spelling of any scheme reaches code that
+  connects by itself. The check and VLC's choice of a module ignore case,
+  so a scheme may be routed only if its modules ignore it too. The mms
+  module does not ("mmsh" went to the proxy, "MMSH" straight to the
+  server, by TCP and UDP), so mmsh is refused since 27.12.2026: Windows
+  Media servers, long dead.
 - FFmpeg (modules/demux/avformat/demux.c) gets an empty protocol
   whitelist, so it can't open nested inputs (an HLS playlist's segments)
   itself.
@@ -34,6 +40,10 @@ as they are. While the property is set:
   through, so a connection from before a proxy change is dropped, not
   reused: no request goes past a newly set proxy, and the login never
   reaches an origin. A proxy URL that can't be read fails the request.
+- https works at all: VLC hands the tunnel its TLS client where a logger
+  is wanted (since 2019, still so in its master of July 2026), and the
+  tunnel's first message ended the process. The same with a proxy that
+  the device itself has set (http.proxyHost).
 - The login never reaches the debug log: the outgoing-request lines of
   h1conn.c, legacy http.c and mmsh.c show only the request line, and
   legacy http.c no longer logs the full proxy URL.
@@ -45,15 +55,15 @@ as they are. While the property is set:
 Not upstream.
 ---
  modules/access/http.c          |   7 +-
- modules/access/http/connmgr.c  | 138 ++++++++++++++++++++++----------
+ modules/access/http/connmgr.c  | 142 ++++++++++++++++++++++----------
  modules/access/http/h1conn.c   |   5 +-
  modules/access/http/tunnel.c   |  11 ++-
  modules/access/mms/mmsh.c      |   4 +-
  modules/demux/avformat/demux.c |  11 +++
- src/android/specific.c         | 142 ++++++++++++++++++++++++++++++++-
+ src/android/specific.c         | 146 ++++++++++++++++++++++++++++++++-
  src/input/access.c             |  11 +++
  src/libvlc.h                   |   8 ++
- 9 files changed, 285 insertions(+), 52 deletions(-)
+ 9 files changed, 292 insertions(+), 53 deletions(-)
 
 diff --git a/modules/access/http.c b/modules/access/http.c
 index 5e56a4f..bc15580 100644
@@ -81,7 +91,7 @@ index 5e56a4f..bc15580 100644
      free( stream.ptr );
  
 diff --git a/modules/access/http/connmgr.c b/modules/access/http/connmgr.c
-index ca73485..5fde68e 100644
+index ca73485..a5b942b 100644
 --- a/modules/access/http/connmgr.c
 +++ b/modules/access/http/connmgr.c
 @@ -95,6 +95,19 @@ static char *vlc_http_proxy_find(const char *hostname, unsigned port,
@@ -161,7 +171,7 @@ index ca73485..5fde68e 100644
      if (idempotent)
      {   /* If the request is idempotent, try to reuse an existing connection.
           * Otherwise, it is possible but unadvisable as we would not know if
-@@ -170,21 +215,23 @@ static struct vlc_http_msg *vlc_https_request(struct vlc_http_mgr *mgr,
+@@ -170,21 +215,25 @@ static struct vlc_http_msg *vlc_https_request(struct vlc_http_mgr *mgr,
          struct vlc_http_msg *resp = vlc_http_mgr_reuse(mgr, host, port, req,
                                                         payload);
          if (resp != NULL)
@@ -172,9 +182,12 @@ index ca73485..5fde68e 100644
      }
  
 -    char *proxy = vlc_http_proxy_find(host, port, true);
++    /* [Cobi 0007] VLC hands the tunnel mgr->creds as its logger: the first
++     * message about it ended the process, for every https address. */
      if (proxy != NULL)
 -    {
-         tls = vlc_https_connect_proxy(mgr->creds, mgr->creds,
+-        tls = vlc_https_connect_proxy(mgr->creds, mgr->creds,
++        tls = vlc_https_connect_proxy(mgr->logger, mgr->creds,
                                        host, port, &http2, proxy);
 -        free(proxy);
 -    }
@@ -189,7 +202,7 @@ index ca73485..5fde68e 100644
  
      struct vlc_http_conn *conn;
  
-@@ -203,13 +250,11 @@ static struct vlc_http_msg *vlc_https_request(struct vlc_http_mgr *mgr,
+@@ -203,13 +252,11 @@ static struct vlc_http_msg *vlc_https_request(struct vlc_http_mgr *mgr,
      if (unlikely(conn == NULL))
      {
          vlc_tls_Close(tls);
@@ -205,7 +218,7 @@ index ca73485..5fde68e 100644
      return vlc_http_mgr_reuse(mgr, host, port, req, payload);
  }
  
-@@ -221,52 +266,60 @@ static struct vlc_http_msg *vlc_http_request(struct vlc_http_mgr *mgr,
+@@ -221,52 +268,60 @@ static struct vlc_http_msg *vlc_http_request(struct vlc_http_mgr *mgr,
      if (mgr->creds != NULL && mgr->conn != NULL)
          return NULL; /* switch from HTTPS to HTTP not implemented */
  
@@ -300,7 +313,7 @@ index ca73485..5fde68e 100644
      return resp;
  }
  
-@@ -299,6 +352,7 @@ struct vlc_http_mgr *vlc_http_mgr_create(vlc_object_t *obj,
+@@ -299,6 +354,7 @@ struct vlc_http_mgr *vlc_http_mgr_create(vlc_object_t *obj,
      mgr->creds = NULL;
      mgr->jar = jar;
      mgr->conn = NULL;
@@ -391,7 +404,7 @@ index f41169c..9600729 100644
      error = avformat_open_input( &p_sys->ic, psz_url, p_sys->fmt, &options );
      if( error < 0 )
 diff --git a/src/android/specific.c b/src/android/specific.c
-index 89642ad..1d63a8b 100644
+index 89642ad..bae732f 100644
 --- a/src/android/specific.c
 +++ b/src/android/specific.c
 @@ -32,7 +32,9 @@
@@ -404,7 +417,7 @@ index 89642ad..1d63a8b 100644
  
  static JavaVM *s_jvm = NULL;
  #define GENERIC_DIR_COUNT (VLC_SNAPSHOTS_DIR - VLC_DESKTOP_DIR + 1)
-@@ -331,10 +333,128 @@ char *config_GetSysPath(vlc_sysdir_t type, const char *filename)
+@@ -331,10 +333,132 @@ char *config_GetSysPath(vlc_sysdir_t type, const char *filename)
      return path;
  }
  
@@ -420,12 +433,16 @@ index 89642ad..1d63a8b 100644
 + * While one is set, libVLC never connects past it:
 + * - the schemes in app_proxy_routed go to it: "https" as CONNECT (tunnel.c),
 + *   the others as absolute-form requests (http/connmgr.c, legacy http.c for
-+ *   icyx/unsv/itpc, mmsh.c). If it is down, they fail; nothing goes direct.
++ *   icyx/unsv/itpc). If it is down, they fail; nothing goes direct.
 + *   It comes before the device's own proxy (http.proxyHost).
 + * - access_New() (src/input/access.c) refuses every scheme that is neither
 + *   routed nor in app_proxy_local, also after a redirect: the http module
 + *   turns ICY answers into icyx:// and "Pragma: features" into mmsh://, and a
 + *   Location may name any scheme (rtsp, ftp, smb, ...).
++ * Both lists take a scheme in any spelling, as VLC does when it looks for a
++ * module. So a scheme may stand there only if its modules do too. mms.c does
++ * not: it goes through the proxy for "mmsh", but for "MMSH" it connects by
++ * itself. That is why mmsh is refused.
 + * A login in the URL goes to the proxy as Basic Proxy-Authorization on every
 + * request, so the proxy can turn away any other process. The debug log never
 + * shows it. Read through System.getProperty, the call below already makes for
@@ -433,7 +450,7 @@ index 89642ad..1d63a8b 100644
 +#define APP_PROXY_PROPERTY "ch.codebits.cobiplayer.proxy"
 +
 +static const char *const app_proxy_routed[] = {
-+    "http", "https", "icyx", "unsv", "itpc", "mmsh", NULL
++    "http", "https", "icyx", "unsv", "itpc", NULL
 +};
 +static const char *const app_proxy_local[] = {
 +    "file", "fd", "stream", "directory", "dir", "concat", "list", "data",
@@ -535,7 +552,7 @@ index 89642ad..1d63a8b 100644
      /**
       * Determines the network proxy server to use (if any).
       *
-@@ -351,7 +471,23 @@ char *vlc_getProxyUrl(const char *url)
+@@ -351,7 +475,23 @@ char *vlc_getProxyUrl(const char *url)
  
      env = get_env(&b_detach);
      if (env == NULL)

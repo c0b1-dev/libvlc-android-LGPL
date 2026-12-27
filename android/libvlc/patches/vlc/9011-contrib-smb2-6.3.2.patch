@@ -1,0 +1,52 @@
+From 4e5165abaa73bc762e2343824009787e3aa6c93b Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9011-smb2@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 27 Dec 2026 21:41:49 +0100
+Subject: [PATCH] contrib: smb2: 6.3.2, libsmb2's security fixes
+
+libsmb2 6.1 trusts lengths and offsets in a server's answers: a malformed or
+hostile server can make it read and write outside its buffers (libsmb2's notes
+on 6.3; 6.3.1 and 6.3.2 add more of the same, and refuse a reply that drops its
+signature or its encryption). Cobi Player plays recordings from the network
+drive whose address its user types in.
+
+6.3.x is libsmb2's branch for security fixes only, with the calls of 6.1; VLC
+master took the same step with 6.3.1 (874d229c). The two patches VLC applied to
+6.1 are part of it; their files stay in the tree, unused. 7.0.0 changes the
+calls and needs newer VLC code (d9d5ec0b, b8eca3d6): drop this patch once the
+pinned VLC has it. VideoLAN's mirror has no 6.3.2; the build takes GitHub's
+archive of the tag, checked by its SHA-512.
+
+Apple's engine: SwiftVLC-LGPL's scripts/patches/0011-smb2-6.3.2.patch.
+---
+ contrib/src/smb2/SHA512SUMS | 2 +-
+ contrib/src/smb2/rules.mak  | 4 +---
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/contrib/src/smb2/SHA512SUMS b/contrib/src/smb2/SHA512SUMS
+index 7b9aa9ecbb..bd03b98a4d 100644
+--- a/contrib/src/smb2/SHA512SUMS
++++ b/contrib/src/smb2/SHA512SUMS
+@@ -1 +1 @@
+-7f481b22f90b82d19c6bb29537ef10229b3ff4aff3d46dff5b11ee22c9c0410f1d58f466cf0774507d1d6f03c06dd82b223b1f4be75da239402e57749382fe5f  libsmb2-6.1.tar.gz
++1559f4f1a7760f7abbdf944b3762cda7d650979b20ed2170aacdf5a61218875b274fe011e9837459d7b6d742938163d021888536aa3ef810c9f31b7f49f17f13  libsmb2-6.3.2.tar.gz
+diff --git a/contrib/src/smb2/rules.mak b/contrib/src/smb2/rules.mak
+index a2589a7fb1..53229fe824 100644
+--- a/contrib/src/smb2/rules.mak
++++ b/contrib/src/smb2/rules.mak
+@@ -1,5 +1,5 @@
+ # SMB2
+-SMB2_VERSION := 6.1
++SMB2_VERSION := 6.3.2
+ SMB2_URL := $(GITHUB)/sahlberg/libsmb2/archive/refs/tags/libsmb2-$(SMB2_VERSION).tar.gz
+ 
+ ifdef BUILD_NETWORK
+@@ -19,8 +19,6 @@ $(TARBALLS)/libsmb2-$(SMB2_VERSION).tar.gz:
+ smb2: UNPACK_DIR=libsmb2-libsmb2-$(SMB2_VERSION)
+ smb2: libsmb2-$(SMB2_VERSION).tar.gz .sum-smb2
+ 	$(UNPACK)
+-	$(APPLY) $(SRC)/smb2/0001-cmake-add-ENABLE_LIBKRB5-and-ENABLE_GSSAPI-options.patch
+-	$(APPLY) $(SRC)/smb2/0001-fix-Fixed-undeclared-identifier-ENXIO-in-android.patch
+ 	$(MOVE)
+ 
+ SMB2_CONF := -DENABLE_LIBKRB5=OFF

@@ -1,0 +1,330 @@
+From 03e22c153dff7aa073037b8f821a22a45a075c22 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9010-record@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 27 Dec 2026 21:41:49 +0100
+Subject: [PATCH] record: a name without the address, broadcasts as .ts, a
+ clean start
+
+Three faults of recording a stream that plays (libvlc_media_player_record),
+found and measured for Cobi Player on 27.12.2026:
+
+- The file's name held the last piece of the stream's address and everything
+  behind its question mark: a token or a login stood in it, and a long address
+  made a name no file system takes, so nothing was written and nobody was told.
+  It is "vlc-record-<date>-<time>" now.
+- A playlist (HLS) stream with AC-3, E-AC-3 or AAC sound was written as .mp4,
+  which can be played only once it has been closed: a recording whose app was
+  ended was lost. "ts" now stands first in the record module's list, so what a
+  broadcast carries is written as MPEG-TS, readable up to its last packet.
+- Such a file began with seconds of sound without a picture, or with a still
+  picture: the packetizer stamps the first key picture up to a key picture
+  distance too early. That picture now gets its own time, and the file starts
+  at the key picture nearest to where the last track begins.
+
+Measured on a Mac with Apple's engine (the same change is SwiftVLC-LGPL's
+scripts/patches/0010-record-name-ts-start.patch): picture and sound together
+in 80 of 80 starts, every killed recording plays, every link records. What it
+does not settle: Cobi Player's openspec/changes/recording/design.md, D8.
+
+Not upstream: VLC master (27.12.2026) has all three places as they were.
+---
+ include/vlc_input_item.h    |  10 +-
+ modules/stream_out/record.c | 224 ++++++++++++++++++++++++++++++++++--
+ 2 files changed, 223 insertions(+), 11 deletions(-)
+
+diff --git a/include/vlc_input_item.h b/include/vlc_input_item.h
+index c6332f28bd..49792edb57 100644
+--- a/include/vlc_input_item.h
++++ b/include/vlc_input_item.h
+@@ -423,8 +423,16 @@ input_item_GetType( input_item_t *p_i, bool *is_network )
+ /**
+  * Record prefix string.
+  * TODO make it configurable.
++ *
++ * Cobi Player patch 9010 (not upstream): without "-$ N-$ p". "$ N" is the item's
++ * name: for a stream, the last piece of its address and everything behind
++ * the question mark, so a token or a login stood in the file's name, and an
++ * address long enough made a name no file system takes: nothing was written
++ * and nobody was told. "$ p" is the stream's "now playing" text. A caller
++ * that records gives the folder, and a folder of its own to every recording:
++ * two that begin in the same second have the same name.
+  */
+-#define INPUT_RECORD_PREFIX "vlc-record-%Y-%m-%d-%Hh%Mm%Ss-$ N-$ p"
++#define INPUT_RECORD_PREFIX "vlc-record-%Y-%m-%d-%Hh%Mm%Ss"
+ 
+ /**
+  * This function creates a sane filename path.
+diff --git a/modules/stream_out/record.c b/modules/stream_out/record.c
+index 79aed99087..491aefc8fb 100644
+--- a/modules/stream_out/record.c
++++ b/modules/stream_out/record.c
+@@ -272,6 +272,21 @@ typedef struct
+  * Do not do non native and non standard association !
+  * Muxer will be probe if no entry found */
+ static const muxer_properties_t p_muxers[] = {
++    /* Cobi Player patch 9010 (not upstream): "ts" stands first, so that what a
++     * broadcast carries is written as MPEG-TS. The line was the last but two,
++     * and a line above it took the stream first: "mp4" H.264 or HEVC with
++     * AC-3, E-AC-3, AAC or DTS, "ps" MPEG-2 video, "raw" a channel that is
++     * sound alone. An MP4 is whole only once it has been closed: a recording
++     * whose process was killed could not be played at all. A track "ts" does
++     * not list (AV1, MPEG-4 Part 2, a text subtitle) still falls through to
++     * the lines below. */
++    M( "ts", "ts", 8000,        VLC_CODEC_MPGV, VLC_CODEC_MP2V, VLC_CODEC_MP1V,
++                                VLC_CODEC_H264, VLC_CODEC_HEVC,
++                                VLC_CODEC_MPGA, VLC_CODEC_MP2, VLC_CODEC_MP3,
++                                VLC_CODEC_DVD_LPCM, VLC_CODEC_A52, VLC_CODEC_EAC3,
++                                VLC_CODEC_DTS,  VLC_CODEC_MP4A,
++                                VLC_CODEC_DVBS, VLC_CODEC_TELETEXT ),
++
+     M( "raw", "mp3", 1,         VLC_CODEC_MPGA, VLC_CODEC_MP2, VLC_CODEC_MP3 ),
+     M( "raw", "a52", 1,         VLC_CODEC_A52, VLC_CODEC_EAC3 ),
+     M( "raw", "dts", 1,         VLC_CODEC_DTS ),
+@@ -304,13 +319,6 @@ static const muxer_properties_t p_muxers[] = {
+                                 VLC_CODEC_U8, VLC_CODEC_S16L, VLC_CODEC_S24L,
+                                 VLC_CODEC_MP4V ),
+ 
+-    M( "ts", "ts", 8000,        VLC_CODEC_MPGV, VLC_CODEC_MP2V, VLC_CODEC_MP1V,
+-                                VLC_CODEC_H264, VLC_CODEC_HEVC,
+-                                VLC_CODEC_MPGA, VLC_CODEC_MP2, VLC_CODEC_MP3,
+-                                VLC_CODEC_DVD_LPCM, VLC_CODEC_A52, VLC_CODEC_EAC3,
+-                                VLC_CODEC_DTS,  VLC_CODEC_MP4A,
+-                                VLC_CODEC_DVBS, VLC_CODEC_TELETEXT ),
+-
+     M( "avformat{mux=webm}", "webm", 32,
+                                 VLC_CODEC_VP8, VLC_CODEC_VP9,
+                                 VLC_CODEC_VORBIS, VLC_CODEC_OPUS ),
+@@ -409,6 +417,105 @@ static vlc_tick_t BlockTick( const block_t *p_block )
+         return p_block->i_pts;
+ }
+ 
++/* Cobi Player patch 9010 (not upstream), down to OutputStart, which says what it is
++ * for. */
++
++/* The "ts" muxer drops a block that lies more than ten seconds behind what
++ * it holds of the track that carries the clock, and with it what it holds of
++ * that track (mux/mpeg/ts.c, "too strange dts"). So no picture track is
++ * started alone for longer than this. */
++#define RECORD_START_ALONE_MAX VLC_TICK_FROM_SEC( 9 )
++
++/* When a block is shown or heard. */
++static vlc_tick_t BlockShowTick( const block_t *p_block )
++{
++    return p_block->i_pts != VLC_TICK_INVALID ? p_block->i_pts : p_block->i_dts;
++}
++
++/* Gives a picture track's first block the time it belongs to, if that block
++ * is a key picture, and says whether that time is known now. It is one
++ * picture before the block behind it, or as many before the first block
++ * behind it that carries a stamp. Calling it again changes nothing. */
++static bool SettleFirstKeyTick( sout_stream_id_sys_t *id )
++{
++    block_t *p_first = id->p_first;
++
++    if( id->fmt.i_cat != VIDEO_ES || p_first == NULL ||
++        !( p_first->i_flags & BLOCK_FLAG_TYPE_I ) )
++        return false;
++
++    /* The first block behind it that says when it is decoded, and how many
++     * blocks behind it that one is: a second field right behind a break in
++     * the stream carries no stamp (and is dropped, as before this patch). */
++    const block_t *p_dated = p_first->p_next;
++    int i_behind = 1;
++    while( p_dated != NULL && p_dated->i_dts == VLC_TICK_INVALID )
++    {
++        p_dated = p_dated->p_next;
++        i_behind++;
++    }
++    if( p_dated == NULL )
++        return false;
++
++    /* How long a picture is, the blocks from there on say: the smallest step
++     * from one to the next, up to the next key picture. The smallest, so
++     * that a hole in the stream is not taken for a picture; and not a number
++     * from here, so that a stream with a picture a second keeps its own. */
++    vlc_tick_t i_step = 0;
++    for( const block_t *p_block = p_dated; p_block->p_next != NULL;
++         p_block = p_block->p_next )
++    {
++        const block_t *p_next = p_block->p_next;
++
++        if( p_block->i_dts != VLC_TICK_INVALID &&
++            p_next->i_dts != VLC_TICK_INVALID &&
++            p_next->i_dts > p_block->i_dts &&
++            ( i_step == 0 || p_next->i_dts - p_block->i_dts < i_step ) )
++            i_step = p_next->i_dts - p_block->i_dts;
++        if( p_next->i_flags & BLOCK_FLAG_TYPE_I )
++            break;
++    }
++    if( i_step == 0 )
++        return false;
++
++    /* A first block that does not stand more than three quarters of a
++     * picture before that time carries its own stamps (the packetizer was
++     * handed it first, or knew the stream's parameters already). They are
++     * left as they are: stamps are rounded, and pictures are not all of one
++     * length. */
++    const vlc_tick_t i_tick = p_dated->i_dts - i_behind * i_step;
++    if( i_tick - BlockTick( p_first ) > i_step * 3 / 4 )
++    {
++        /* Its two stamps are both another picture's. (Or the stream has a
++         * hole right behind a first picture that carries its own: stamps do
++         * not tell the two apart, and that picture then moves to the far side
++         * of the hole, where the file then starts: the sound in the hole is
++         * dropped.) It is shown one picture before the earliest of the
++         * pictures up to the next key picture, and not before it is decoded.
++         * Where pictures that are shown before it stand behind it (an open
++         * group), that is as many pictures too early, and one more: stamps
++         * alone do not tell them from the pictures shown after it. It is the
++         * file's first picture, and it stands until the next one is due. The
++         * block right behind it counts also when it is a key picture: the
++         * second field of this one. */
++        vlc_tick_t i_shown = VLC_TICK_INVALID;
++        for( const block_t *p_block = p_first->p_next;
++             p_block != NULL && ( p_block == p_first->p_next ||
++                                  !( p_block->i_flags & BLOCK_FLAG_TYPE_I ) );
++             p_block = p_block->p_next )
++        {
++            if( p_block->i_pts != VLC_TICK_INVALID &&
++                ( i_shown == VLC_TICK_INVALID || p_block->i_pts < i_shown ) )
++                i_shown = p_block->i_pts;
++        }
++
++        p_first->i_dts = i_tick;
++        p_first->i_pts = i_shown != VLC_TICK_INVALID && i_shown - i_step > i_tick
++                       ? i_shown - i_step : i_tick;
++    }
++    return true;
++}
++
+ static void OutputStart( sout_stream_t *p_stream )
+ {
+     sout_stream_sys_t *p_sys = p_stream->p_sys;
+@@ -542,20 +649,114 @@ static void OutputStart( sout_stream_t *p_stream )
+     /* Compute highest timestamp of first I over all streams */
+     p_sys->i_dts_start = 0;
+     vlc_tick_t i_highest_head_dts = 0;
++
++    /* Cobi Player patch 9010 (not upstream), in the two loops below.
++     *
++     * Only a picture or a sound track says where the file starts. A subtitle
++     * track's first block can lie seconds behind everything else, and all
++     * picture and sound before it was thrown away.
++     *
++     * The packetizers (H.264, HEVC) stamp the first picture they let through
++     * with the time of the first data they were handed: up to one key picture
++     * distance too early. Taken as the start, that picture stood still until
++     * the next one was due; found "before the start" because the sound began
++     * later, it was dropped, and with it every picture up to the next key
++     * picture, while the sound ran.
++     *
++     * So a picture track's first key picture is given its own time first
++     * (SettleFirstKeyTick), and the track then starts at the key picture
++     * nearest to where the last track begins: the last one that is decoded
++     * before that moment, or the first one after it. From the earlier one,
++     * the file shows picture alone until the last track joins; from the
++     * later one, everything before it is dropped. The shorter of the two is
++     * taken, and the earlier one when they are equal or no later one is
++     * held. The file starts where that key picture is decoded: a sound track
++     * that begins after it does not move the start, or the key picture would
++     * be dropped for it and the next one can be seconds away.
++     *
++     * Not taken: a first block whose time could not be settled; a key
++     * picture right behind one that counted (the second field of a picture
++     * coded as two, or the next picture of a stream of nothing but key
++     * pictures, where every other one is enough); and a key picture more
++     * than RECORD_START_ALONE_MAX before the last track begins. Where the
++     * held beginning has no key picture to take (a recording ended within a
++     * few pictures, stamps that say nothing, or the only one lies too far
++     * back), the start is the latest of the tracks' first key pictures and
++     * first sound blocks, as before this patch.
++     *
++     * With several picture tracks the file starts at the earliest of the key
++     * pictures taken; a track whose own lies later starts at its first key
++     * picture from there on (b_wait_key in OutputSend). */
++    bool b_key_start = false;
++    vlc_tick_t i_key_start = 0;
++    for( int i = 0; i < p_sys->i_id; i++ )
++    {
++        sout_stream_id_sys_t *id = p_sys->id[i];
++
++        if( !id->id || !id->p_first )
++            continue;
++        if( id->fmt.i_cat != AUDIO_ES && id->fmt.i_cat != VIDEO_ES )
++            continue;
++
++        SettleFirstKeyTick( id );
++
++        const vlc_tick_t i_head_dts = BlockTick( id->p_first );
++        if( i_head_dts > i_highest_head_dts )
++            i_highest_head_dts = i_head_dts;
++    }
++
+     for( int i = 0; i < p_sys->i_id; i++ )
+     {
+         sout_stream_id_sys_t *id = p_sys->id[i];
+ 
+         if( !id->id || !id->p_first )
+             continue;
++        if( id->fmt.i_cat != AUDIO_ES && id->fmt.i_cat != VIDEO_ES )
++            continue;
+ 
+         const block_t *p_block = id->p_first;
+         vlc_tick_t i_dts = BlockTick( p_block );
+ 
+-        if( i_dts > i_highest_head_dts &&
+-           ( id->fmt.i_cat == AUDIO_ES || id->fmt.i_cat == VIDEO_ES ) )
++        const block_t *p_key = NULL;
++        if( id->fmt.i_cat == VIDEO_ES )
++        {
++            const bool b_first_settled = SettleFirstKeyTick( id );
++            const block_t *p_early = NULL;
++            bool b_counted = false;
++
++            for( p_key = p_block; p_key != NULL; p_key = p_key->p_next )
++            {
++                const bool b_behind_one = b_counted;
++
++                b_counted = false;
++                if( !( p_key->i_flags & BLOCK_FLAG_TYPE_I ) || b_behind_one )
++                    continue;
++                b_counted = true;
++                if( p_key == p_block && !b_first_settled )
++                    continue;
++                if( BlockTick( p_key ) >= i_highest_head_dts )
++                    break;
++                p_early = p_key;
++            }
++
++            if( p_early != NULL && i_highest_head_dts - BlockTick( p_early ) >
++                                   RECORD_START_ALONE_MAX )
++                p_early = NULL;
++
++            /* p_early is decoded before the last track begins, p_key is not. */
++            if( p_early != NULL &&
++                ( p_key == NULL ||
++                  i_highest_head_dts - BlockShowTick( p_early ) <=
++                  BlockTick( p_key ) - i_highest_head_dts ) )
++                p_key = p_early;
++        }
++
++        if( p_key != NULL )
+         {
+-            i_highest_head_dts = i_dts;
++            if( !b_key_start || BlockTick( p_key ) < i_key_start )
++                i_key_start = BlockTick( p_key );
++            b_key_start = true;
++            continue;
+         }
+ 
+         for( ; p_block != NULL; p_block = p_block->p_next )
+@@ -571,6 +772,9 @@ static void OutputStart( sout_stream_t *p_stream )
+             p_sys->i_dts_start = i_dts;
+     }
+ 
++    if( b_key_start )
++        p_sys->i_dts_start = i_key_start;
++
+     if( p_sys->i_dts_start == 0 )
+         p_sys->i_dts_start = i_highest_head_dts;
+ 

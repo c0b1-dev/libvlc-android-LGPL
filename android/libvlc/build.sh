@@ -1,8 +1,8 @@
 #!/bin/bash
 #
 # build.sh — builds libVLC 4 for Android, LGPL only, inside VideoLAN's build image (resolve.sh
-# names it). The workflow .github/workflows/android-libvlc.yml runs it; it needs Linux, the NDK
-# and the SDK of that image, and a few hours per ABI.
+# names it). The public repository's workflow runs it (c0b1-dev/libvlc-android-LGPL,
+# .github/workflows/android-libvlc.yml); it needs Linux, the NDK and the SDK of that image.
 #
 #   android/libvlc/build.sh natives <abi>   → out/libs/<abi>/*.so and out/modules-<abi>.txt
 #   android/libvlc/build.sh aar             → out/libvlc.aar (needs out/libs/<abi> of every ABI)
@@ -13,6 +13,7 @@
 #   - VLC's own GPL-2+ code out, which that switch does not reach either: its GPL modules and Lua
 #     (patches/libvlcjni/0002, which also keeps VLC's Lua scripts out of the package) and FFmpeg's
 #     yadif inside the deinterlace plugin (patches/vlc/9007). check.sh refuses a package with any;
+#   - SMB 1 out: VLC's dsm module and its library (patches/libvlcjni/0006). check.sh refuses it too;
 #   - our fixes to libvlcjni (patches/libvlcjni/) and to VLC (patches/vlc/), each with its
 #     reason in its header;
 #   - libvlc.so and libvlcjni.so with their symbol table, for crash traces (see natives());

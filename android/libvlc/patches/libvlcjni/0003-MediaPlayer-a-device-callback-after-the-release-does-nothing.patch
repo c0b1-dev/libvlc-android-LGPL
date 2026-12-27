@@ -1,0 +1,32 @@
+MediaPlayer: an audio device callback after the release does nothing
+
+Android tells MediaPlayer on the main thread about audio devices coming and going (an
+AudioDeviceCallback), from the first play until the release. Signing the callback off keeps Android
+from queueing another one, but one that is already on the main thread's queue still runs. If another
+thread released the player meanwhile, there is no native player left: nativeSetAudioOutputDevice
+throws "can't get VLCObject instance" (an IllegalStateException) on the main thread, which ends the
+app. It gets that far only when the output to use changed: from "stereo" to "pcm" or back, once the
+first device that takes encoded sound came or the last one went (probably an HDMI screen that
+switched its mode). The app releases its players on a thread of their own (OneStream). Seen once, on a
+TV box.
+
+release() sets the reference count to 0 under the player's lock before it frees the native player, and
+updateAudioOutputDevice holds the same lock, so asking isReleased() there is enough. The broadcast
+receiver for Android 5 goes through the same method.
+
+Upstream still has the gap: master (on 27.12.2026 its last commit was the one we pin) and the 3.x
+branch. Drop this patch once updateAudioOutputDevice, or the callback, asks isReleased() itself.
+
+--- a/libvlc/src/main/java/org/videolan/libvlc/MediaPlayer.java
++++ b/libvlc/src/main/java/org/videolan/libvlc/MediaPlayer.java
+@@ -471,6 +471,10 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+     });
+ 
+     private synchronized void updateAudioOutputDevice(long encodingFlags, String defaultDevice) {
++        /* Android may have queued the device callback on the main thread before release() signed it
++         * off. It then arrives here with no native player left to set a device on. */
++        if (isReleased())
++            return;
+         mCanDoPassthrough = encodingFlags != 0;
+         final String newDeviceId = mAudioDigitalOutputEnabled && mCanDoPassthrough ? "encoded:" + encodingFlags : defaultDevice;
+         if (!newDeviceId.equals(mAudioPlugOutputDevice)) {

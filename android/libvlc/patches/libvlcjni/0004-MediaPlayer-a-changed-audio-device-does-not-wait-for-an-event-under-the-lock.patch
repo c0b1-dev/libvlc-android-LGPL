@@ -1,0 +1,108 @@
+MediaPlayer: a changed audio device doesn't wait for an event under the player's lock
+
+The app could freeze when a sound output came or went while a player lived (a TV's HDMI sound). Android
+calls on the main thread; MediaPlayer took its Java lock and set the device with the lock held. A new
+device is an event too, and libVLC sends one event at a time. An event already on its way to Java holds
+libVLC's event lock and waits for the Java lock (dispatchEventFromNative). Both then wait for good.
+
+The device is chosen under the lock and set without it; retain() keeps the native player until then. If
+the app releases the player in that moment, the last release() is this one, on the main thread. It takes
+milliseconds after a stop; if the stream was just ending by itself, it waits for the rest of that end. A
+call that comes a moment later waits for the same, as before: release() holds the lock while the native
+player goes.
+
+A change that comes from Android no longer registers for the changes again. It is registered, or play()
+is just doing that. Registering sets a device too, the first time, so for the app's own choice (which
+Cobi Player never makes) it happens without the lock.
+
+Not touched: play() registers with the lock held, before the player's first stream, when no event is
+under way (the app gives each player one medium). setAudioOutput(), setAudioDigitalOutputEnabled() and
+forceAudioDigitalEncodings(), which the app doesn't call, still call libVLC with the lock held.
+
+Found on 27.12.2026 in a stress test (once in 600 closes).
+Held by the app's VLCPlayerLocksTest, which stands still at once without this patch.
+
+Upstream: master (on 27.12.2026 its last commit was the one we pin) and the 3.x branch have the same
+code. Goes on top of 0003. Drop this patch once updateAudioOutputDevice calls libVLC without the lock.
+
+--- a/libvlc/src/main/java/org/videolan/libvlc/MediaPlayer.java
++++ b/libvlc/src/main/java/org/videolan/libvlc/MediaPlayer.java
+@@ -470,17 +470,23 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+         }
+     });
+ 
+-    private synchronized void updateAudioOutputDevice(long encodingFlags, String defaultDevice) {
+-        /* Android may have queued the device callback on the main thread before release() signed it
+-         * off. It then arrives here with no native player left to set a device on. */
+-        if (isReleased())
+-            return;
+-        mCanDoPassthrough = encodingFlags != 0;
+-        final String newDeviceId = mAudioDigitalOutputEnabled && mCanDoPassthrough ? "encoded:" + encodingFlags : defaultDevice;
+-        if (!newDeviceId.equals(mAudioPlugOutputDevice)) {
++    private void updateAudioOutputDevice(long encodingFlags, String defaultDevice) {
++        final String newDeviceId;
++        synchronized (this) {
++            /* Android may have queued the device callback on the main thread before release() signed it
++             * off. It then arrives here with no native player left to set a device on. */
++            if (isReleased())
++                return;
++            mCanDoPassthrough = encodingFlags != 0;
++            newDeviceId = mAudioDigitalOutputEnabled && mCanDoPassthrough ? "encoded:" + encodingFlags : defaultDevice;
++            if (newDeviceId.equals(mAudioPlugOutputDevice))
++                return;
+             mAudioPlugOutputDevice = newDeviceId;
+-            setAudioOutputDeviceInternal(mAudioPlugOutputDevice, false);
++            /* The device is set without the lock: the native player stays until then. */
++            retain();
+         }
++        setAudioOutputDeviceInternal(newDeviceId, false);
++        release();
+     }
+ 
+     private boolean isEncoded(int encoding) {
+@@ -1002,23 +1008,34 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+         return true;
+     }
+ 
+-    private synchronized boolean setAudioOutputDeviceInternal(String id, boolean fromUser) {
+-        mAudioOutputDevice = id;
+-        if (fromUser) {
+-            /* The user forced a device, don't listen to audio plug events and let the user decide */
+-            mListenAudioPlug = mAudioOutputDevice == null && isAudioDigitalOutputCapable();
+-            if (!mListenAudioPlug)
+-                registerAudioPlug(false);
++    private boolean setAudioOutputDeviceInternal(String id, boolean fromUser) {
++        synchronized (this) {
++            mAudioOutputDevice = id;
++            if (fromUser) {
++                /* The user forced a device, don't listen to audio plug events and let the user decide */
++                mListenAudioPlug = mAudioOutputDevice == null && isAudioDigitalOutputCapable();
++                if (!mListenAudioPlug)
++                    registerAudioPlug(false);
++            }
+         }
+ 
++        /* Not with the lock held: a new device is an event too, and libVLC sends one event at a time.
++         * An event on its way to Java waits for the lock (dispatchEventFromNative) while this one
++         * waits for that event to be through. */
+         final boolean ret = nativeSetAudioOutputDevice(id);
+ 
+-        if (!ret) {
+-            mAudioOutputDevice = null;
+-            mListenAudioPlug = false;
++        final boolean listen;
++        synchronized (this) {
++            if (!ret) {
++                mAudioOutputDevice = null;
++                mListenAudioPlug = false;
++            }
++            /* A change the listener asked for finds it registered, or play() is just doing that. */
++            listen = fromUser && mListenAudioPlug;
+         }
+ 
+-        if (mListenAudioPlug)
++        /* Nor here: the first time, it sets a device itself. */
++        if (listen)
+             registerAudioPlug(true);
+ 
+         return ret;

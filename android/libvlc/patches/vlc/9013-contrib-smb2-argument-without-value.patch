@@ -1,0 +1,92 @@
+From 43468b3a9cd95b23176dd77cacd6e68a6cc0d153 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9013-smb2-arguments@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 27 Dec 2026 23:00:00 +0100
+Subject: [PATCH] contrib: smb2: an argument without its value is an error
+
+libsmb2 6.3.2 (and 6.1 before it) reads the value of "sec", "vers" and "timeout"
+without asking whether there is one: "smb://host/share/x?sec" ends the process.
+A stream's address comes from the provider, so no address may do that.
+
+libsmb2's own fix of 19.07.2026 (41db8c5e). It is part of 7.0.0, not of a 6.3
+release; it goes with the libsmb2 that carries it.
+
+The same as the Apple engine's patch 0013.
+---
+ ...-value-for-some-of-the-url-arguments.patch | 51 +++++++++++++++++++
+ contrib/src/smb2/rules.mak                    |  1 +
+ 2 files changed, 52 insertions(+)
+ create mode 100644 contrib/src/smb2/0001-Check-that-we-have-the-required-value-for-some-of-the-url-arguments.patch
+
+diff --git a/contrib/src/smb2/0001-Check-that-we-have-the-required-value-for-some-of-the-url-arguments.patch b/contrib/src/smb2/0001-Check-that-we-have-the-required-value-for-some-of-the-url-arguments.patch
+new file mode 100644
+index 0000000..4f56da8
+--- /dev/null
++++ b/contrib/src/smb2/0001-Check-that-we-have-the-required-value-for-some-of-the-url-arguments.patch
+@@ -0,0 +1,51 @@
++From 41db8c5ed9a5091b0d76e88535266b1e8741d153 Mon Sep 17 00:00:00 2001
++From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
++Date: Sun, 19 Jul 2026 17:51:22 +1000
++Subject: [PATCH] Check that we have the required value for some of the url
++ arguments
++
++Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
++---
++ lib/init.c | 15 +++++++++++++++
++ 1 file changed, 15 insertions(+)
++
++diff --git a/lib/init.c b/lib/init.c
++index 299143fe..065b299d 100644
++--- a/lib/init.c
+++++ b/lib/init.c
++@@ -123,6 +123,11 @@ smb2_parse_args(struct smb2_context *smb2, const char *args)
++                 } else if (!strcmp(args, "be")) {
++                         smb2->endianness = 1;
++                 } else if (!strcmp(args, "sec")) {
+++                        if (!value) {
+++                                smb2_set_error(smb2, "Missing value for "
+++                                               "argument: %s", args);
+++                                return -1;
+++                        }
++                         if(!strcmp(value, "krb5")) {
++                                 smb2->sec = SMB2_SEC_KRB5;
++                         } else if(!strcmp(value, "krb5cc")) {
++@@ -136,6 +141,11 @@ smb2_parse_args(struct smb2_context *smb2, const char *args)
++                                 return -1;
++                         }
++                 } else if (!strcmp(args, "vers")) {
+++                        if (!value) {
+++                                smb2_set_error(smb2, "Missing value for "
+++                                               "argument: %s", args);
+++                                return -1;
+++                        }
++                         if(!strcmp(value, "2")) {
++                                 smb2->version = SMB2_VERSION_ANY2;
++                         } else if(!strcmp(value, "3")) {
++@@ -157,6 +167,11 @@ smb2_parse_args(struct smb2_context *smb2, const char *args)
++                                 return -1;
++                         }
++                 } else if (!strcmp(args, "timeout")) {
+++                        if (!value) {
+++                                smb2_set_error(smb2, "Missing value for "
+++                                               "argument: %s", args);
+++                                return -1;
+++                        }
++                         smb2->timeout = (int)strtol(value, NULL, 10);
++                 } else {
++                         smb2_set_error(smb2, "Unknown argument: %s", args);
+diff --git a/contrib/src/smb2/rules.mak b/contrib/src/smb2/rules.mak
+index 53229fe..d8f3b0f 100644
+--- a/contrib/src/smb2/rules.mak
++++ b/contrib/src/smb2/rules.mak
+@@ -19,6 +19,7 @@ $(TARBALLS)/libsmb2-$(SMB2_VERSION).tar.gz:
+ smb2: UNPACK_DIR=libsmb2-libsmb2-$(SMB2_VERSION)
+ smb2: libsmb2-$(SMB2_VERSION).tar.gz .sum-smb2
+ 	$(UNPACK)
++	$(APPLY) $(SRC)/smb2/0001-Check-that-we-have-the-required-value-for-some-of-the-url-arguments.patch
+ 	$(MOVE)
+ 
+ SMB2_CONF := -DENABLE_LIBKRB5=OFF
+-- 
+2.54.0 (Apple Git-157)
+

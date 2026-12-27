@@ -1,0 +1,84 @@
+From 2bf4659ef38708f79c7e30db4b534bfc81d96b7d Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9014-sdp-proxy@localhost>
+From: Cobi Player <build@localhost>
+Date: Sun, 27 Dec 2026 23:00:00 +0100
+Subject: [PATCH] rtp, live555: no SDP while a proxy is set
+
+Patch 9003 keeps everything on the app's proxy: http(s) goes to it, access_New()
+refuses the other network schemes, FFmpeg gets no protocols. One way past it was
+left. An http answer whose body is an SDP ("v=0") is not opened by an access but by
+a demuxer, and the two for it, rtp and live555, look up the server the body names
+and open UDP sockets themselves: past the proxy, from the viewer's own address.
+
+Both now refuse an SDP body while vlc_getProxyUrl() names a proxy, the app's or the
+device's own (http.proxyHost): the test of 9003's line for FFmpeg. With neither,
+nothing changes. While the app's is set, rtsp:// and rtp:// addresses are refused by
+their scheme already.
+
+Looked at once, every module with the capability "demux", "stream_filter",
+"stream_extractor" or "stream_directory" (66 source files): no other one opens a
+socket or looks a name up by itself. HLS, DASH and Smooth fetch through VLC's http
+code (to the proxy); mkv, vobsub, archive and hds open further addresses through
+access_New(); FFmpeg's demuxers are 9003's line.
+
+The Android twin of the Apple engine's patch 0014. Not upstream.
+---
+ modules/access/live555.cpp | 11 +++++++++++
+ modules/access/rtp/rtp.c   | 12 ++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/modules/access/live555.cpp b/modules/access/live555.cpp
+index a032fe9..94a577a 100644
+--- a/modules/access/live555.cpp
++++ b/modules/access/live555.cpp
+@@ -48,6 +48,7 @@
+ #include <vlc_strings.h>
+ #include <vlc_interrupt.h>
+ #include <vlc_keystore.h>
++#include <vlc_network.h>
+ #include <vlc_threads.h>
+ #include <vlc_cxx_helpers.hpp>
+ 
+@@ -378,6 +379,16 @@ static int  Open ( vlc_object_t *p_this )
+         {
+             return VLC_EGENERIC;
+         }
++
++        /* [Cobi 9014] As in rtp/rtp.c: an SDP body names addresses that would
++         * be looked up and connected to past the proxy, by live555 itself. */
++        char *proxy = vlc_getProxyUrl( "http://sdp.invalid/" );
++        if( proxy != NULL )
++        {
++            free( proxy );
++            msg_Err( p_demux, "SDP refused (live555): it would bypass the proxy" );
++            return VLC_EGENERIC;
++        }
+     }
+ 
+     p_demux->pf_demux  = Demux;
+diff --git a/modules/access/rtp/rtp.c b/modules/access/rtp/rtp.c
+index 9c6c6f8..eecc7a7 100644
+--- a/modules/access/rtp/rtp.c
++++ b/modules/access/rtp/rtp.c
+@@ -287,6 +287,18 @@ static int OpenSDP(vlc_object_t *obj)
+     if (vlc_stream_Peek(demux->s, &peek, 3) < 3 || memcmp(peek, "v=0", 3))
+         return VLC_EGENERIC; /* not an SDP */
+ 
++    /* [Cobi 9014] Whatever an SDP body came over, it names the address to
++     * receive from: below, that name is looked up and UDP sockets are opened,
++     * past any proxy. While one is set, nothing of that happens (as in
++     * demux/avformat/demux.c, patch 9003). */
++    char *proxy = vlc_getProxyUrl("http://sdp.invalid/");
++    if (proxy != NULL)
++    {
++        free(proxy);
++        msg_Err(obj, "SDP refused: it would bypass the proxy");
++        return VLC_EGENERIC;
++    }
++
+     if (vlc_stream_GetSize(demux->s, &size))
+         size = 65536;
+     else if (size > 65536) {
+-- 
+2.54.0 (Apple Git-157)
+

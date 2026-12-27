@@ -1,0 +1,107 @@
+MediaPlayer: stop() doesn't hang on a stream that ends by itself
+
+nativeStop() held a lock of its own (stop_lock) while libvlc_media_player_stop_async() asked for the
+player's. libVLC sends the Stopped event with the player's lock held, and the event took stop_lock. A
+stream that ended or failed by itself just as the app stopped it left the two waiting for each other for
+good: the app gave up on that player after 10 seconds, the next stream started that much later, and the
+player was never freed. Seen on 27.12.2026 in 4 of 48 runs with an address that refused the connection.
+
+The wait now uses the player's own lock (libvlc_media_player_lock, _wait and _signal, LibVLC 4), so there
+is no second one to take in the wrong order. stop() returns a little later than before: once the Stopped
+event has reached Java, not from inside it. The flag is reset only by the stop that is under way, so a
+second stop() at the same time doesn't take it from the first.
+
+Held by the app's VLCPlayerLocksTest, which hangs within a few streams without this patch.
+
+Upstream: master (on 27.12.2026 its last commit was the one we pin) has the same code. Drop this patch
+once nativeStop() holds no lock of its own over libvlc_media_player_stop_async().
+
+--- a/libvlc/jni/libvlcjni-mediaplayer.c
++++ b/libvlc/jni/libvlcjni-mediaplayer.c
+@@ -20,7 +20,6 @@
+  * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
+  *****************************************************************************/
+ 
+-#include <pthread.h>
+ #include <stdlib.h>
+ 
+ #include "libvlcjni-vlcobject.h"
+@@ -60,9 +59,7 @@ struct vlcjni_object_sys
+     libvlc_video_viewpoint_t *p_vp;
+ 
+ #if defined(LIBVLC_VERSION_MAJOR) && LIBVLC_VERSION_MAJOR >= 4
+-    pthread_mutex_t     stop_lock;
+-    pthread_cond_t      stop_cond;
+-    bool                stopped;
++    bool stopped; /* under the player's own lock (libvlc_media_player_lock) */
+ #endif
+ };
+ 
+@@ -94,13 +91,9 @@ MediaPlayer_event_cb(vlcjni_object *p_obj, const libvlc_event_t *p_ev,
+     {
+ #if defined(LIBVLC_VERSION_MAJOR) && LIBVLC_VERSION_MAJOR >= 4
+         case libvlc_MediaPlayerStopped:
+-            pthread_mutex_lock(&p_obj->p_sys->stop_lock);
+-            if (!p_obj->p_sys->stopped)
+-            {
+-                p_obj->p_sys->stopped = true;
+-                pthread_cond_signal(&p_obj->p_sys->stop_cond);
+-            }
+-            pthread_mutex_unlock(&p_obj->p_sys->stop_lock);
++            /* libVLC sends it with the player's lock held */
++            p_obj->p_sys->stopped = true;
++            libvlc_media_player_signal(p_obj->u.p_mp);
+             break;
+ #endif
+         case libvlc_MediaPlayerBuffering:
+@@ -163,12 +156,6 @@ MediaPlayer_newCommon(JNIEnv *env, jobject thiz, vlcjni_object *p_obj,
+     }
+     libvlc_media_player_set_android_context(p_obj->u.p_mp, p_obj->p_sys->jwindow);
+ 
+-#if defined(LIBVLC_VERSION_MAJOR) && LIBVLC_VERSION_MAJOR >= 4
+-    pthread_mutex_init(&p_obj->p_sys->stop_lock, NULL);
+-    pthread_cond_init(&p_obj->p_sys->stop_cond, NULL);
+-    p_obj->p_sys->stopped = true;
+-#endif
+-
+     VLCJniObject_attachEvents(p_obj, MediaPlayer_event_cb,
+                               libvlc_media_player_event_manager(p_obj->u.p_mp),
+                               mp_events);
+@@ -225,11 +212,6 @@ Java_org_videolan_libvlc_MediaPlayer_nativeRelease(JNIEnv *env, jobject thiz)
+ 
+     free(p_obj->p_sys->p_vp);
+ 
+-#if defined(LIBVLC_VERSION_MAJOR) && LIBVLC_VERSION_MAJOR >= 4
+-    pthread_mutex_destroy(&p_obj->p_sys->stop_lock);
+-    pthread_cond_destroy(&p_obj->p_sys->stop_cond);
+-#endif
+-
+     free(p_obj->p_sys);
+ 
+     VLCJniObject_release(env, thiz, p_obj);
+@@ -360,15 +342,17 @@ Java_org_videolan_libvlc_MediaPlayer_nativeStop(JNIEnv *env, jobject thiz)
+ #if defined(LIBVLC_VERSION_MAJOR) && LIBVLC_VERSION_MAJOR >= 4
+     /* XXX: temporary during the VLC 3.0 -> 4.0 transition. The Java API need
+      * to be updated to handle async stop (only?). */
+-    pthread_mutex_lock(&p_obj->p_sys->stop_lock);
+-    p_obj->p_sys->stopped = false;
+-    int ret = libvlc_media_player_stop_async(p_obj->u.p_mp);
+-    if (ret == 0)
++    /* The player's own lock, not a second one: the Stopped event comes with it held. With a lock of
++     * its own, held while stop_async asked for the player's, a stream that stopped by itself in that
++     * moment left the two waiting for each other. */
++    libvlc_media_player_lock(p_obj->u.p_mp);
++    if (libvlc_media_player_stop_async(p_obj->u.p_mp) == 0)
++    {
++        p_obj->p_sys->stopped = false; /* only here: a second stop() must not take it from the first */
+         while (!p_obj->p_sys->stopped)
+-            pthread_cond_wait(&p_obj->p_sys->stop_cond, &p_obj->p_sys->stop_lock);
+-    else
+-        p_obj->p_sys->stopped = true;
+-    pthread_mutex_unlock(&p_obj->p_sys->stop_lock);
++            libvlc_media_player_wait(p_obj->u.p_mp);
++    }
++    libvlc_media_player_unlock(p_obj->u.p_mp);
+ #else
+     libvlc_media_player_stop(p_obj->u.p_mp);
+ #endif

@@ -1,0 +1,35 @@
+SMB 1 stays out: neither VLC's dsm module nor its library
+
+VLC has two modules for smb://. Where smb2 (libsmb2: SMB 2 and 3) fails for another reason than the
+network, dsm (libdsm) tries the address with SMB 1, which today's servers refuse and which neither
+signs nor encrypts.
+And while libdsm is there, smb2 asks the whole home network for a server's name it cannot look
+up (NetBIOS broadcasts), also while the app's proxy is set (VLC patches 9003 and 9012).
+
+Cobi Player reads and writes the viewer's own network drive over SMB 2 and 3 only, and takes no
+smb:// address from a playlist (M3U.kt), so nothing is lost.
+
+- build-libvlc.sh: `--disable-libdsm` for the contribs, `--disable-dsm` for VLC's configure.
+
+android/libvlc/check.sh refuses a package with it. The Apple engine leaves it out too
+(build-libvlc.sh of its fork, Step 1d3).
+
+--- a/buildsystem/build-libvlc.sh
++++ b/buildsystem/build-libvlc.sh
+@@ -299,7 +299,7 @@ VLC_CONTRIB_ARGS="\
+     --enable-harfbuzz \
+     --enable-jpeg \
+     --enable-libarchive \
+-    --enable-libdsm \
++    --disable-libdsm \
+     --enable-libplacebo \
+     --disable-lua \
+     --enable-microdns \
+@@ -322,6 +322,7 @@ VLC_CONFIGURE_ARGS="\
+     --disable-caca \
+     --disable-dbus \
+     --disable-decklink \
++    --disable-dsm \
+     --disable-dv1394 \
+     --disable-faad \
+     --disable-fluidsynth \
