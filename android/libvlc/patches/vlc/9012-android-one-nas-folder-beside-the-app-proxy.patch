@@ -1,4 +1,4 @@
-From bc98b6aa3b77bcc389432388cd9a89774b658ac3 Mon Sep 17 00:00:00 2001
+From 0e9adc32241c2c873da85a3ef8f18abe58f7573a Mon Sep 17 00:00:00 2001
 Message-Id: <cobiplayer-9012-android-nas-folder@localhost>
 From: Cobi Player <build@localhost>
 Date: Sun, 27 Dec 2026 21:52:17 +0100
@@ -22,11 +22,12 @@ again before libsmb2 takes it apart: "nas%2540other" would become a login and th
 host "other". So the host may hold only letters, digits and "-._~", or be an IPv6
 address in brackets (its zone as "%25wlan0"). Anything that is no such folder (an
 empty share, a login, a query, a fragment, another scheme), and a property that
-can't be read, mean none. An address with a query never passes: libsmb2 would take
-it as arguments. Nor does a folder or an address that opens another one than it says:
-an encoded '/', NUL or '?' would move its parts, a '%' without its two digits makes VLC
-encode all the others again (another name), and ".." leads out of the folder, with '\'
-for '/' as well.
+can't be read, mean none. An address with a '?' or '#' of its own never passes: libsmb2
+takes what follows the one as arguments, and VLC cuts the address at the other, so that
+"folder/..##" opened the one above (seen on a share of our own; no drive was asked). Nor
+does a folder or an address that opens another one than it says: an encoded '/', NUL or
+'?' would move its parts, a '%' without its two digits makes VLC encode all the others
+again (another name), and ".." leads out of the folder, with '\' for '/' as well.
 
 Not touched: where http and https go. They are routed before this is asked, and
 always to the proxy. With the property not set the engine behaves as with 9003
@@ -36,16 +37,16 @@ in this engine (patches/libvlcjni/0006).
 
 The Android twin of the Apple engine's patch 0012. Not upstream.
 ---
- src/android/specific.c | 118 +++++++++++++++++++++++++++++++++++++++++
- src/input/access.c     |   6 ++-
+ src/android/specific.c | 122 +++++++++++++++++++++++++++++++++++++++++
+ src/input/access.c     |   6 +-
  src/libvlc.h           |   5 ++
- 3 files changed, 127 insertions(+), 2 deletions(-)
+ 3 files changed, 131 insertions(+), 2 deletions(-)
 
 diff --git a/src/android/specific.c b/src/android/specific.c
-index bae732f..3aab804 100644
+index bae732f..2baad16 100644
 --- a/src/android/specific.c
 +++ b/src/android/specific.c
-@@ -451,6 +451,124 @@ bool vlc_android_AppProxyAllowsScheme(const char *scheme)
+@@ -451,6 +451,128 @@ bool vlc_android_AppProxyAllowsScheme(const char *scheme)
      return !set;
  }
  
@@ -63,27 +64,34 @@ index bae732f..3aab804 100644
 + * https are not asked here: they always go to the proxy. */
 +#define APP_PROXY_FOLDER_PROPERTY "ch.codebits.cobiplayer.nas"
 +
-+/* Whether an address opens just what it says. smb2.c decodes the whole of it
-+ * before libsmb2 takes it apart: an encoded '/' or NUL would leave the share
-+ * empty, an encoded '?' begin arguments. Where a '%' stands alone, VLC encodes
-+ * every one of them once more: "My%20Share" would be asked for by just that
-+ * name. And ".." leads out of a folder, '\' being another '/' to SMB. */
++/* Whether an address opens just what it says. What follows a '?' libsmb2 takes
++ * as arguments, and VLC cuts the address at a '#': "folder/..##" opened the one
++ * above. smb2.c decodes the whole of it before libsmb2 takes it apart: an
++ * encoded '/' or NUL would leave the share empty, an encoded '?' begin
++ * arguments. Where a '%' stands alone, VLC encodes every one of them once more:
++ * "My%20Share" would be asked for by just that name. And ".." leads out of a
++ * folder, '\' being another '/' to SMB. A '#' in a recording's name is written
++ * "%23"; the others no name on such a drive can hold. */
 +static bool app_proxy_address_plain(const char *text)
 +{
-+    if (strchr(text, '\\') != NULL)
-+        return false;
++    /* three letters, then the codes of NUL, '.', '/', '?' and '\' */
++    static const char never[] = "?#\\%00%2E%2e%2F%2f%3F%3f%5C%5c";
++
 +    for (const char *up = text; (up = strstr(up, "/..")) != NULL; up += 3)
 +        if (up[3] == '/' || up[3] == '\0')
 +            return false;
 +
-+    while ((text = strchr(text, '%')) != NULL)
++    for (; *text != '\0'; text++)
 +    {
++        if (memchr(never, *text, 3) != NULL)
++            return false;
++        if (*text != '%')
++            continue;
 +        if (strspn(text + 1, "0123456789ABCDEFabcdef") < 2)
 +            return false;
-+        const char letter[] = { '%', text[1], text[2], '\0' };
-+        if (strstr("%00%2E%2e%2F%2f%3F%3f%5C%5c", letter) != NULL)
++        const char code[] = { '%', text[1], text[2], '\0' };
++        if (strstr(never + 3, code) != NULL)
 +            return false;
-+        text += 3;
 +    }
 +    return true;
 +}
@@ -117,19 +125,16 @@ index bae732f..3aab804 100644
 +    if (*p == ':')
 +        p += 1 + strspn(p + 1, "0123456789");
 +
-+    /* a share of at least one letter, no query, no fragment, '/' at the end */
++    /* a share of at least one letter, '/' at the end */
 +    return p[0] == '/' && p[1] != '/' && p[1] != '\0'
-+        && strpbrk(p, "?#") == NULL && p[strlen(p) - 1] == '/'
-+        && app_proxy_address_plain(p);
++        && p[strlen(p) - 1] == '/' && app_proxy_address_plain(p);
 +}
 +
 +bool vlc_android_AppProxyExcepts(const char *url)
 +{
 +    if (strncmp(url, "smb://", 6) != 0)
 +        return false;
-+    /* What follows a '?' libsmb2 takes as arguments. No recording's address has
-+     * any, and in each a '%' of its name is written "%25". */
-+    if (strchr(url, '?') != NULL || !app_proxy_address_plain(url))
++    if (!app_proxy_address_plain(url))
 +        return false;
 +
 +    bool b_detach;

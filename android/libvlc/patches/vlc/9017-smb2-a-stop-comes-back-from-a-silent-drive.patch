@@ -1,0 +1,45 @@
+From 63b32fe23f2fd11605e76611d34d9a949d186347 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9017-smb2-stop@localhost>
+From: Cobi Player <build@localhost>
+Date: Mon, 28 Dec 2026 02:30:00 +0100
+Subject: [PATCH] smb2: a stop comes back from a drive that says nothing
+
+VLC keeps the connection to a network drive for five seconds, for the next address on
+it. Where the drive says nothing on it any more (asleep, out of the Wi-Fi), a stop
+ended that wait, and VLC went on to a new connection and waited there. Its interrupt is
+used up by the first wait, so nothing ended the second one: the stop hung for as long as
+the drive said nothing. The app waits for a stop on its main thread, so the app stood
+still. VLC asks now whether it is being stopped before it connects anew.
+
+Still so in VLC's master of 28.12.2026. Seen on an emulator (a second film opened right
+after one that had ended), measured on a Mac with Apple's engine, the same code: the stop
+had not come back after 20 s, with this it takes 0.01 s. Stops while a film plays, while
+it is paused, after a jump and at the first opening came back before, too.
+
+The same as the Apple engine's patch 0017. Not upstream.
+---
+ modules/access/smb2.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/modules/access/smb2.c b/modules/access/smb2.c
+index 793fcf92cf..2232b80d07 100644
+--- a/modules/access/smb2.c
++++ b/modules/access/smb2.c
+@@ -760,6 +760,14 @@ vlc_smb2_connect_open_share(stream_t *access, const char *url,
+         }
+         else
+             vlc_access_cache_entry_Delete(cache_entry);
++
++        /* [Cobi 9017] A stop ends one wait only, and that one is over. VLC went on
++         * to a new connection, and waited for a server that says nothing. */
++        if (vlc_killed())
++        {
++            err = -EINTR;
++            goto error;
++        }
+     }
+ 
+     smb2_set_security_mode(sys->smb2, SMB2_NEGOTIATE_SIGNING_ENABLED);
+-- 
+2.54.0 (Apple Git-157)
+

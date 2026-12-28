@@ -47,7 +47,7 @@ good() {
     echo "Write data extends beyond end of PDU" >> "$work/pkg/jni/$abi/libvlc.so"
     echo "ch.codebits.cobiplayer.nas" >> "$work/pkg/jni/$abi/libvlc.so"
     echo "0123456789ABCDEFabcdef:." >> "$work/pkg/jni/$abi/libvlc.so"
-    echo "%00%2E%2e%2F%2f%3F%3f%5C%5c" >> "$work/pkg/jni/$abi/libvlc.so"
+    echo "?#\%00%2E%2e%2F%2f%3F%3f%5C%5c" >> "$work/pkg/jni/$abi/libvlc.so"
     echo "Missing value for argument: %s" >> "$work/pkg/jni/$abi/libvlc.so"
     echo "SDP refused: it would bypass the proxy" >> "$work/pkg/jni/$abi/libvlc.so"
     echo "SDP refused (live555): it would bypass the proxy" >> "$work/pkg/jni/$abi/libvlc.so"
@@ -123,6 +123,7 @@ good; grep -v "end of PDU" "$arm64/libvlc.so" > "$work/libvlc.so" && mv "$work/l
 good; grep -v cobiplayer.nas "$arm64/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm64/libvlc.so"; expect "lacks the folder beside the proxy" "an engine built without the folder beside the proxy"
 good; grep -v "abcdef:" "$arm32/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm32/libvlc.so"; expect "takes any host" "an engine that takes any host for the folder beside the proxy, 32-bit"
 good; grep -v "%2F%2f" "$arm64/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm64/libvlc.so"; expect "another folder than the address says" "an engine that opens another folder than the address says"
+good; sed 's/^?#.%00/%00/' "$arm32/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm32/libvlc.so"; expect "another folder than the address says" "an engine that cuts the folder's address at a '#', 32-bit"
 good; grep -v "Missing value" "$arm32/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm32/libvlc.so"; expect "ends the app at an smb:// address" "an engine whose libsmb2 lacks the fix for an argument without its value, 32-bit"
 good; grep -v "SDP refused:" "$arm64/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm64/libvlc.so"; expect "the rtp module" "an engine whose rtp module opens an SDP body beside the proxy"
 good; grep -v "(live555)" "$arm32/libvlc.so" > "$work/libvlc.so" && mv "$work/libvlc.so" "$arm32/libvlc.so"; expect "the live555 module" "an engine whose live555 module opens an SDP body beside the proxy, 32-bit"
@@ -141,7 +142,7 @@ markers=$(awk '/grep -qaF/ { match($0, /grep -qaF ("[^"]+"|[^ ]+)/); m = substr(
 [ "$(wc -l <<<"$markers")" -ge 10 ] || { echo "  ✗ read fewer than 10 patch markers from check.sh"; failures=$((failures + 1)); }
 while IFS=$'\t' read -r number marker; do
   patch=("$here"/patches/"$number"-*.patch)
-  if [ -f "${patch[0]}" ] && grep -qF -- "$marker" "${patch[0]}"; then
+  if [ -f "${patch[0]}" ] && grep -qF -- "${marker//\\/\\\\}" "${patch[0]}"; then   # C writes a '\' twice
     echo "  ✓ patch $number holds the check's marker \"$marker\""
   else
     echo "  ✗ check.sh looks for \"$marker\", which patch $number does not hold"

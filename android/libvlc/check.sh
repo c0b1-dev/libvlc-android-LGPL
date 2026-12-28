@@ -18,8 +18,10 @@
 #   5. libvlc.so carries the app's proxy (patches/vlc/9003): it reads the app's Java property
 #      (the name EngineProxy.PROPERTY in the core; EngineProxyTest holds the three together), and refuses
 #      at the opening what would go past it. ⚠ No text in the library shows that this holds for every
-#      spelling of a scheme ("MMSH"), nor that https through the proxy does not end the app: that takes the
-#      app's trial of the built package (run-android.sh in its repository);
+#      spelling of a scheme ("MMSH") and for a radio that breaks off, that https through the proxy does not
+#      end the app, nor that an odd http answer does not (patches/vlc/9015 and 9016), nor that a stop comes
+#      back from a drive that says nothing (patches/vlc/9017): that takes the app's trial of the built package
+#      (run-android.sh in its repository);
 #   6. libvlc.so carries the display's close fix (patches/vlc/9004): its time-out message;
 #   7. libvlc.so carries the adaptive stop fix (patches/vlc/9005): its debug line;
 #   8. libvlc.so carries the decoder's missing-window fix (patches/vlc/9006): its debug line;
@@ -29,7 +31,7 @@
 #  12. libvlc.so carries libsmb2 6.3.2, not 6.1 (VLC patch 9011): one of its new messages;
 #  13. libvlc.so knows the one folder on a network drive beside the app's proxy (patches/vlc/9012): it reads the
 #      app's second Java property, and has the two lists that keep every other folder out: the letters of an
-#      IPv6 address, and the codes no address may hold;
+#      IPv6 address, and the letters and codes no address may hold;
 #  14. libvlc.so ends at no smb:// address whose argument has no value (VLC patch 9013): libsmb2's new message;
 #  15. libvlc.so opens nothing for an SDP body while a proxy is set (patches/vlc/9014): both modules' refusals;
 #  16. libvlc.so speaks no SMB 1 (patches/libvlcjni/0006): neither VLC's dsm module nor libdsm;
@@ -141,8 +143,8 @@ for abi in $ABIS; do
     || fail "$abi: libvlc.so lacks the folder beside the proxy (patches/vlc/9012: no ch.codebits.cobiplayer.nas) — a profile with an own connection plays nothing from its network drive."
   grep -qaF "0123456789ABCDEFabcdef:." "$dir/libvlc.so" \
     || fail "$abi: libvlc.so takes any host for the folder beside the proxy (patches/vlc/9012: an encoded '/' or '@' names another drive)."
-  grep -qaF "%00%2E%2e%2F%2f%3F%3f%5C%5c" "$dir/libvlc.so" \
-    || fail "$abi: libvlc.so opens another folder than the address says (patches/vlc/9012: %2F, %00 or \"..\" lead out of the one beside the proxy)."
+  grep -qaF "?#\%00%2E%2e%2F%2f%3F%3f%5C%5c" "$dir/libvlc.so" \
+    || fail "$abi: libvlc.so opens another folder than the address says (patches/vlc/9012: a '#', %2F, %00 or \"..\" lead out of the one beside the proxy)."
   echo "  ✓ $abi: the one folder beside the app's proxy (patches/vlc/9012)"
 
   grep -qaF "Missing value for argument" "$dir/libvlc.so" \

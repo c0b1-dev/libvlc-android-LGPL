@@ -1,0 +1,213 @@
+From 3910086b43f48ab6f65381d695a06316e8e03827 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9015-http-odd-answers@localhost>
+From: Cobi Player <build@localhost>
+Date: Mon, 28 Dec 2026 01:30:00 +0100
+Subject: [PATCH] http: an odd answer no longer ends the app or keeps it asking
+
+Faults of VLC's old http code (modules/access/http.c, src/network/http_auth.c), older
+than this engine and still in VLC's master of 28.12.2026. It opens icyx, unsv and itpc,
+an http address whose answer is a radio's, and every address the newer module gave up,
+as after a 401. A provider's server can send all of these, and so can the proxy or, over
+http, whoever stands in between.
+
+- "Authentication-Info: cnonce="x"" (or "Proxy-Authentication-Info") where no digest
+  login was sent: the word was compared with NULL, and the process ended. It is passed
+  over, and the stream goes on. Where one was sent, an answer without "rspauth" counts
+  as a wrong one.
+- A digest login asked for by an answer that then breaks off, or holds a line that is no
+  header: http.c comes to vlc_http_auth_Deinit() twice, and the second time freed
+  everything once more. It leaves nothing to free now.
+- A digest login asked for, and a login in the address: http.c asked again, but
+  Connect() throws away what a digest is made from, so the same request went out for
+  ever, some 2,700 times a second. The address fails now, as with a wrong login. (No
+  digest login over http works in VLC 4; this does not change that.)
+- A login, from the address, from VLC's memory of an earlier one or typed: http.c kept
+  pointers to it that are freed when Open() returns. A radio that broke off was asked
+  again with whatever lay there by then, sent to the server as the login. It keeps
+  copies now.
+- A radio that breaks off is asked again. So was, for ever and as fast as it answered, a
+  server that sent nothing at all, one that names itself after every single byte, and
+  one that had a redirect or a login page by then. Asked again now only after a
+  connection that brought something, and the answer counts only if it is a stream.
+- After a login that was typed, the server's word for what it guards ("realm") was
+  stored after it had been freed. Where a server asked for two logins in one answer, the
+  first one's words were never freed.
+
+Measured on a Mac with Apple's engine, the same code, under the address sanitizer: 105 of
+3,446 odd answers ended the process; with this none does, by http or as a radio.
+
+The same as the Apple engine's patch 0015. Not upstream.
+---
+ modules/access/http.c   | 58 ++++++++++++++++++++++-------------------
+ src/network/http_auth.c | 13 +++++++--
+ 2 files changed, 42 insertions(+), 29 deletions(-)
+
+diff --git a/modules/access/http.c b/modules/access/http.c
+index cba24288b6..dad4f6e31a 100644
+--- a/modules/access/http.c
++++ b/modules/access/http.c
+@@ -145,6 +145,20 @@ static bool IsSameRoute( stream_t *p_access )
+     return b_same;
+ }
+ 
++/* [Cobi 9015] Keeps a login of its own. VLC kept what the credential points at:
++ * gone when Open() returns, and sent when a radio that broke off is asked again. */
++static int SetLogin( access_sys_t *p_sys, const vlc_credential *p_credential )
++{
++    free( p_sys->psz_username );
++    free( p_sys->psz_password );
++    p_sys->psz_username = strdup( p_credential->psz_username );
++    p_sys->psz_password = strdup( p_credential->psz_password );
++    p_sys->url.psz_username = p_sys->psz_username;
++    p_sys->url.psz_password = p_sys->psz_password;
++    return p_sys->psz_username != NULL && p_sys->psz_password != NULL
++         ? VLC_SUCCESS : VLC_ENOMEM;
++}
++
+ /*****************************************************************************
+  * Open:
+  *****************************************************************************/
+@@ -237,7 +251,7 @@ static int Open( vlc_object_t *p_this )
+     psz = vlc_getProxyUrl(psz_url);
+     if( psz != NULL )
+     {
+-        /* [Cobi 0007] No "proxy: <URL>" here: the URL carries the login.
++        /* [Cobi 9003] No "proxy: <URL>" here: the URL carries the login.
+          * Its host and port are logged below. */
+         p_sys->b_proxy = true;
+         vlc_UrlParse( &p_sys->proxy, psz );
+@@ -277,11 +291,8 @@ static int Open( vlc_object_t *p_this )
+ 
+     ret = vlc_credential_get( &credential, p_access, NULL, NULL, NULL, NULL );
+     if( ret == 0 )
+-    {
+-        p_sys->url.psz_username = (char *) credential.psz_username;
+-        p_sys->url.psz_password = (char *) credential.psz_password;
+-    }
+-    else if( ret == -EINTR )
++        ret = SetLogin( p_sys, &credential );
++    if( ret == -EINTR || ret == VLC_ENOMEM )
+         goto error;
+ 
+     ret = VLC_EGENERIC;
+@@ -298,17 +309,9 @@ connect:
+             msg_Err( p_access, "authentication failed without realm" );
+             goto disconnect;
+         }
+-        /* FIXME ? */
+-        if( p_sys->url.psz_username && p_sys->url.psz_password &&
+-            p_sys->auth.psz_nonce && p_sys->auth.i_nonce == 0 )
+-        {
+-            Disconnect( p_access );
+-            goto connect;
+-        }
+-        free( p_sys->psz_username );
+-        free( p_sys->psz_password );
+-        p_sys->psz_username = p_sys->psz_password = NULL;
+-
++        /* [Cobi 9015] Here VLC asked again when the server wanted a digest and the
++         * address had a login. Connect() forgets what a digest is made from, so
++         * the same request went out for ever, as fast as the server answered. */
+         msg_Dbg( p_access, "authentication failed for realm %s",
+                  p_sys->auth.psz_realm );
+ 
+@@ -320,13 +323,11 @@ connect:
+                                _("Please enter a valid login name and a "
+                                "password for realm %s."), p_sys->auth.psz_realm ) == 0 )
+         {
+-            p_sys->psz_username = strdup(credential.psz_username);
+-            p_sys->psz_password = strdup(credential.psz_password);
+-            if (!p_sys->psz_username || !p_sys->psz_password || !IsSameRoute( p_access ))
++            if( SetLogin( p_sys, &credential ) || !IsSameRoute( p_access ) )
+                 goto disconnect;
+             msg_Err( p_access, "retrying with user=%s", p_sys->psz_username );
+-            p_sys->url.psz_username = p_sys->psz_username;
+-            p_sys->url.psz_password = p_sys->psz_password;
++            /* [Cobi 9015] Disconnect() frees it, vlc_credential_store() reads it */
++            credential.psz_realm = NULL;
+             Disconnect( p_access );
+             goto connect;
+         }
+@@ -451,13 +452,16 @@ static ssize_t Read( stream_t *p_access, void *p_buffer, size_t i_len )
+     if( i_read == 0 )
+     {
+         Disconnect( p_access );
+-        if( p_sys->b_reconnect && IsSameRoute( p_access ) )
++        /* [Cobi 9015] Only where something came, and only for the stream: a server
++         * that sent nothing, a login page or a redirect was asked for ever, as fast
++         * as it answered. */
++        if( p_sys->b_reconnect && p_sys->offset > 0 && IsSameRoute( p_access ) )
+         {
+             msg_Dbg( p_access, "got disconnected, trying to reconnect" );
+-            if( Connect( p_access ) )
+-                msg_Dbg( p_access, "reconnection failed" );
+-            else
++            if( Connect( p_access ) == 0 && p_sys->i_code < 300 )
+                 return -1;
++            msg_Dbg( p_access, "reconnection failed" );
++            Disconnect( p_access );
+         }
+         return 0;
+     }
+@@ -732,7 +736,7 @@ static int Connect( stream_t *p_access )
+         return -1;
+     }
+ 
+-    /* [Cobi 0007] Only the request line: the headers carry logins. */
++    /* [Cobi 9003] Only the request line: the headers carry logins. */
+     msg_Dbg( p_access, "sending request: %.*s",
+              (int)strcspn( stream.ptr, "\r\n" ), stream.ptr );
+     val = vlc_tls_Write(p_sys->stream, stream.ptr, stream.length);
+diff --git a/src/network/http_auth.c b/src/network/http_auth.c
+index 572db699d6..beb8fe8c1b 100644
+--- a/src/network/http_auth.c
++++ b/src/network/http_auth.c
+@@ -222,6 +222,7 @@ void vlc_http_auth_ParseWwwAuthenticateHeader(
+         /* 2 Basic Authentication Scheme */
+         msg_Dbg( p_this, "Using Basic Authentication" );
+         psz_header += sizeof( psz_basic_prefix ) - 1;
++        vlc_http_auth_Deinit( p_auth ); /* [Cobi 9015] what another such line left */
+         p_auth->psz_realm = AuthGetParam( psz_header, "realm" );
+         if ( p_auth->psz_realm == NULL )
+             msg_Warn( p_this, "Basic Authentication: "
+@@ -238,6 +239,7 @@ void vlc_http_auth_ParseWwwAuthenticateHeader(
+             return;
+ 
+         psz_header += sizeof( psz_digest_prefix ) - 1;
++        vlc_http_auth_Deinit( p_auth ); /* [Cobi 9015] as above */
+         p_auth->psz_realm = AuthGetParam( psz_header, "realm" );
+         p_auth->psz_domain = AuthGetParam( psz_header, "domain" );
+         p_auth->psz_nonce = AuthGetParam( psz_header, "nonce" );
+@@ -299,7 +301,10 @@ int vlc_http_auth_ParseAuthenticationInfoHeader(
+     int i_err = VLC_SUCCESS;
+     int i_nonce;
+ 
+-    if ( psz_cnonce )
++    /* [Cobi 9015] A word about a digest login that nobody sent: there is
++     * nothing to check it with. It was compared with NULL, and one header in
++     * a server's answer ended the process. */
++    if ( psz_cnonce && p_auth->psz_cnonce )
+     {
+         if ( strcmp( psz_cnonce, p_auth->psz_cnonce ) != 0 )
+         {
+@@ -336,7 +341,8 @@ int vlc_http_auth_ParseAuthenticationInfoHeader(
+          */
+         psz_digest = AuthDigest( p_this, p_auth, psz_method, psz_path,
+                                  psz_username, psz_password );
+-        if( psz_digest == NULL || strcmp( psz_digest, psz_rspauth ) != 0 )
++        if( psz_digest == NULL || psz_rspauth == NULL
++         || strcmp( psz_digest, psz_rspauth ) != 0 )
+         {
+             msg_Err( p_this, "HTTP Digest Access Authentication: server "
+                              "replied with an invalid response digest "
+@@ -481,4 +487,7 @@ void vlc_http_auth_Deinit( vlc_http_auth_t *p_auth )
+     free( p_auth->psz_qop );
+     free( p_auth->psz_cnonce );
+     free( p_auth->psz_HA1 );
++    /* [Cobi 9015] Where an answer breaks off, http.c comes here twice before it
++     * asks again: the second time freed all of it once more. */
++    vlc_http_auth_Init( p_auth );
+ }
+-- 
+2.54.0 (Apple Git-157)
+

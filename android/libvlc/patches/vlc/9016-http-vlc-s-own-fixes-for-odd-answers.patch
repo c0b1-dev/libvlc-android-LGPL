@@ -1,0 +1,160 @@
+From 8eb7268e4854dc6255f42b0a5e605e96154c7102 Mon Sep 17 00:00:00 2001
+Message-Id: <cobiplayer-9016-http-odd-answers-vlc@localhost>
+From: Cobi Player <build@localhost>
+Date: Mon, 28 Dec 2026 01:30:00 +0100
+Subject: [PATCH] http: VLC's own fixes of November 2026 for odd answers
+
+A server's answer could keep a thread at full speed for ever, which no stop ended,
+or end the app. VLC has mended these since the commit this engine is built from;
+they are here as upstream has them:
+
+- aca353db: a quote that never closes in "Connection", "Transfer-Encoding",
+  "WWW-Authenticate" or "Accept-Ranges" was read again and again.
+- 2ea30229: an HTTP/2 answer with more headers than there is room for and then one
+  that can't be read ended the process.
+- e463a04c: an HTTP/2 answer with empty header frames: the same memory was freed
+  twice, because realloc() to no size frees it and returns NULL.
+- 8879ee7b: the length of a chunk's first line was counted in a type too small for
+  one of 2 GB and more.
+
+Measured on a Mac with Apple's engine, the same code, under the address sanitizer
+(whose realloc() does the same as Android's): 210 of 3,446 odd answers never came to
+an end, and an HTTP/2 server of our own ended the process in both ways; with this
+none does, nor do 1,500 other HTTP/2 answers.
+
+The same as the Apple engine's patch 0016. Drop it once the pinned VLC is of December
+2026 or later.
+---
+ modules/access/http/chunked.c      |  4 ++--
+ modules/access/http/h2frame.c      |  9 ++++++---
+ modules/access/http/hpack.c        | 16 +++++++++-------
+ modules/access/http/message.c      |  5 ++++-
+ modules/access/http/message_test.c |  1 +
+ 5 files changed, 22 insertions(+), 13 deletions(-)
+
+diff --git a/modules/access/http/chunked.c b/modules/access/http/chunked.c
+index da993a382f..56dd938451 100644
+--- a/modules/access/http/chunked.c
++++ b/modules/access/http/chunked.c
+@@ -107,9 +107,9 @@ static block_t *vlc_chunked_read(struct vlc_http_stream *stream)
+             return vlc_chunked_fatal(s);
+         }
+ 
+-        int end;
++        ptrdiff_t end;
+ 
+-        if (sscanf(line, "%" SCNxMAX "%n", &s->chunk_length, &end) < 1
++        if (sscanf(line, "%" SCNxMAX "%tn", &s->chunk_length, &end) < 1
+          || (line[end] != '\0' && line[end] != ';' /* ignore extension(s) */))
+             s->chunk_length = UINTMAX_MAX;
+ 
+diff --git a/modules/access/http/h2frame.c b/modules/access/http/h2frame.c
+index 08dad7ef9d..bad47439aa 100644
+--- a/modules/access/http/h2frame.c
++++ b/modules/access/http/h2frame.c
+@@ -24,6 +24,7 @@
+ 
+ #include <assert.h>
+ #include <stdbool.h>
++#include <stdckdint.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -501,18 +502,20 @@ static void vlc_h2_parse_headers_start(struct vlc_h2_parser *p,
+ static int vlc_h2_parse_headers_append(struct vlc_h2_parser *p,
+                                        const uint8_t *data, size_t len)
+ {
++    size_t newlen;
++
+     assert(p->headers.sid != 0);
+ 
+-    if (p->headers.len + len > 65536)
++    if (ckd_add(&newlen, p->headers.len, len) || newlen > 65536)
+         return vlc_h2_parse_error(p, VLC_H2_INTERNAL_ERROR);
+ 
+-    uint8_t *buf = realloc(p->headers.buf, p->headers.len + len);
++    uint8_t *buf = realloc(p->headers.buf, newlen ? newlen : 1);
+     if (unlikely(buf == NULL))
+         return vlc_h2_parse_error(p, VLC_H2_INTERNAL_ERROR);
+ 
+     p->headers.buf = buf;
+     memcpy(p->headers.buf + p->headers.len, data, len);
+-    p->headers.len += len;
++    p->headers.len = newlen;
+     return 0;
+ }
+ 
+diff --git a/modules/access/http/hpack.c b/modules/access/http/hpack.c
+index e674f07ed8..8057c5798a 100644
+--- a/modules/access/http/hpack.c
++++ b/modules/access/http/hpack.c
+@@ -576,6 +576,7 @@ static int hpack_decode_hdr(struct hpack_decoder *dec,
+ int hpack_decode(struct hpack_decoder *dec, const uint8_t *data,
+                  size_t length, char *headers[][2], unsigned max)
+ {
++    size_t hlen = 0;
+     unsigned count = 0;
+ 
+     while (length > 0)
+@@ -589,10 +590,11 @@ int hpack_decode(struct hpack_decoder *dec, const uint8_t *data,
+         if (name == NULL)
+             continue;
+ 
+-        if (count < max)
++        if (hlen < max)
+         {
+-            headers[count][0] = name;
+-            headers[count][1] = value;
++            headers[hlen][0] = name;
++            headers[hlen][1] = value;
++            hlen++;
+         }
+         else
+         {
+@@ -604,11 +606,11 @@ int hpack_decode(struct hpack_decoder *dec, const uint8_t *data,
+     return count;
+ 
+ error:
+-    while (count > 0)
++    while (hlen > 0)
+     {
+-        count--;
+-        free(headers[count][1]);
+-        free(headers[count][0]);
++        hlen--;
++        free(headers[hlen][1]);
++        free(headers[hlen][0]);
+     }
+     return -1;
+ }
+diff --git a/modules/access/http/message.c b/modules/access/http/message.c
+index ba1a3f632c..2ebdd01855 100644
+--- a/modules/access/http/message.c
++++ b/modules/access/http/message.c
+@@ -645,7 +645,10 @@ const char *vlc_http_next_token(const char *value)
+     if (!*value)
+         return NULL;
+ 
+-    value += vlc_http_quoted_length(value);
++    size_t len = vlc_http_quoted_length(value);
++    if (len == 0 && *value == '"')
++        len = strlen(value);
++    value += len;
+     return value + strspn(value, "\t ,");
+ }
+ 
+diff --git a/modules/access/http/message_test.c b/modules/access/http/message_test.c
+index 8f9f2633db..5c2a4f3621 100644
+--- a/modules/access/http/message_test.c
++++ b/modules/access/http/message_test.c
+@@ -228,6 +228,7 @@ int main(void)
+     assert(check_realm("Basic realm=\"kingdom\"", "kingdom"));
+     assert(check_realm("BaSiC REALM= \"kingdom\"", "kingdom"));
+     assert(check_realm("basic Realm\t=\"kingdom\"", "kingdom"));
++    assert(check_realm("Digest realm=\"kingdom", NULL) == NULL);
+     assert(check_realm("Basic charset=\"utf-8\", realm=\"kingdom\"",
+                        "kingdom"));
+     assert(check_realm("Basic realm=\"Realm is \\\"Hello world!\\\"\"",
+-- 
+2.54.0 (Apple Git-157)
+
